@@ -1,0 +1,21 @@
+{
+  "name": "sluice-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sluice browser extension: hands links to the Sluice app through native messaging",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "check": "tsc --noEmit -p .",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "0.3.8",
+    "@types/node": "22.20.7",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}

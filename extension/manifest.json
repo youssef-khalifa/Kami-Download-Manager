@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_extension_name__",
+  "short_name": "Sluice",
+  "description": "__MSG_extension_description__",
+  "version": "0.1.0",
+  "default_locale": "en",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0V1PzUuAWgXb8MfX/hN68tb2EE8WM/333zW9MHVAI+4xAYn+FDOIdm2D4kMc7y6h0+jAYPYczqCOQcrtcInkjhWPcaikYgIrj9jew1eoKLX1tjgzYgk7FPU6NT4p+berKH7R8Ic8V9t+Zv0GXJ0qJXHQCtefbXdHkOOMaEEOGjoESGwiaejVvOWWPQN08ByrotNk3EYfdYWYKogQjjISPd709KYDL64RgQL4ks3uRX77c2b1BqnRaXoJ6ZOxEdS4J3nJbezI1asWq9aSKifdYh/LyJ4Pte5xWPTJf2dnb3HSOxSjucWheMQxSqPY6YXHfo5rFU8APXc3KR3fC1tl6QIDAQAB",
+  "minimum_chrome_version": "120",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_title": "__MSG_action_title__",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "permissions": ["contextMenus", "nativeMessaging"],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "{2b175754-08db-4396-8472-168054c8043f}",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  }
+}

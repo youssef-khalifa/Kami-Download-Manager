@@ -1,0 +1,16 @@
+# Trunk builds the interface into dist/, which Tauri embeds (tauri.conf.json, frontendDist).
+
+[build]
+target = "index.html"
+dist = "dist"
+public_url = "/"
+filehash = true
+
+# `cargo tauri dev` loads http://127.0.0.1:1420 (tauri.conf.json, devUrl).
+[serve]
+addresses = ["127.0.0.1"]
+port = 1420
+open = false
+
+[watch]
+ignore = ["dist"]

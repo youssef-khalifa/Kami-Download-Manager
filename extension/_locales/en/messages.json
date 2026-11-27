@@ -1,0 +1,98 @@
+{
+  "extension_name": {
+    "message": "Sluice",
+    "description": "Name of the extension."
+  },
+  "extension_description": {
+    "message": "Download links and media with the Sluice download manager.",
+    "description": "Description in the browser's extension list."
+  },
+  "action_title": {
+    "message": "Sluice",
+    "description": "Tooltip of the toolbar button."
+  },
+  "menu_download": {
+    "message": "Download with Sluice",
+    "description": "Context-menu entry on links, images, video and audio."
+  },
+  "error_not_http": {
+    "message": "Sluice downloads only http and https addresses.",
+    "description": "The clicked link or media is not an http or https address."
+  },
+  "error_invalid_request": {
+    "message": "Sluice could not use this address.",
+    "description": "Error code invalid_request."
+  },
+  "error_unsupported_scheme": {
+    "message": "Sluice downloads only http and https addresses.",
+    "description": "Error code unsupported_scheme."
+  },
+  "error_too_large": {
+    "message": "This address is too long for Sluice.",
+    "description": "Error code too_large."
+  },
+  "error_version_mismatch": {
+    "message": "This extension and the Sluice app are different versions. Update Sluice.",
+    "description": "Error code version_mismatch."
+  },
+  "error_unknown_type": {
+    "message": "The Sluice app does not understand this extension. Update Sluice.",
+    "description": "Error code unknown_type."
+  },
+  "error_not_found": {
+    "message": "Sluice no longer has that download.",
+    "description": "Error code not_found."
+  },
+  "error_conflict": {
+    "message": "Another Sluice download already saves to that file.",
+    "description": "Error code conflict."
+  },
+  "error_capture_disabled": {
+    "message": "Taking over browser downloads is turned off in Sluice.",
+    "description": "Error code capture_disabled."
+  },
+  "error_private_window": {
+    "message": "Sluice does not take over downloads from private windows.",
+    "description": "Error code private_window."
+  },
+  "error_busy": {
+    "message": "Sluice is busy. Try again in a moment.",
+    "description": "Error code busy."
+  },
+  "error_app_unavailable": {
+    "message": "Sluice is not running and could not be started. Is Sluice installed?",
+    "description": "Error code app_unavailable."
+  },
+  "error_io": {
+    "message": "Sluice could not write to the download folder.",
+    "description": "Error code io."
+  },
+  "error_database": {
+    "message": "Sluice could not save the download list.",
+    "description": "Error code database."
+  },
+  "error_internal": {
+    "message": "Something went wrong inside Sluice.",
+    "description": "Error code internal."
+  },
+  "error_network": {
+    "message": "Sluice could not reach the server.",
+    "description": "Error code network."
+  },
+  "error_http_status": {
+    "message": "The server refused the download.",
+    "description": "Error code http_status."
+  },
+  "error_disk_full": {
+    "message": "There is not enough free space for this download.",
+    "description": "Error code disk_full."
+  },
+  "error_checksum_mismatch": {
+    "message": "The downloaded file is not the expected one: its checksum differs.",
+    "description": "Error code checksum_mismatch."
+  },
+  "error_blocked": {
+    "message": "Windows security or the antivirus blocked the downloaded file.",
+    "description": "Error code blocked."
+  }
+}

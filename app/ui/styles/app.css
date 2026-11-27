@@ -1,0 +1,291 @@
+/* Sluice interface. Colours are tokens (light, then dark); spacing uses logical properties
+   so a right-to-left language only needs dir="rtl". No component sets inline styles. */
+
+:root {
+  color-scheme: light dark;
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --surface: #f6f7f9;
+  --surface-raised: #ffffff;
+  --text: #1b1f24;
+  --text-muted: #5b6470;
+  --border: #d5dae1;
+  --accent: #0f6c8c;
+  --accent-hover: #0b5874;
+  --accent-text: #ffffff;
+  --danger: #b42318;
+  --danger-surface: #fdecea;
+  --focus: #1a73e8;
+  --radius: 6px;
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #15181c;
+    --surface-raised: #1e2227;
+    --text: #e6e9ed;
+    --text-muted: #9aa4af;
+    --border: #343a42;
+    --accent: #3fb4d8;
+    --accent-hover: #67c6e3;
+    --accent-text: #0b1a20;
+    --danger: #ff8a80;
+    --danger-surface: #3a1d1b;
+    --focus: #8ab4f8;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  block-size: 100%;
+}
+
+body {
+  background: var(--surface);
+  color: var(--text);
+  font: 0.875rem/1.45 var(--font);
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 100%;
+}
+
+.app-header {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-4);
+  padding-block: var(--space-3);
+  padding-inline: var(--space-6);
+  border-block-end: 1px solid var(--border);
+  background: var(--surface-raised);
+}
+
+.app-title {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+.preview-note {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.app-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding-block: var(--space-4);
+  padding-inline: var(--space-6);
+}
+
+.app-footer {
+  padding-block: var(--space-2);
+  padding-inline: var(--space-6);
+  border-block-start: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+}
+
+.section-title {
+  margin-block: 0 var(--space-2);
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+/* Buttons */
+
+.button {
+  padding-block: var(--space-1);
+  padding-inline: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.button:hover {
+  border-color: var(--text-muted);
+}
+
+.button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.button-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.button-primary:hover {
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
+}
+
+.button-quiet {
+  border-color: transparent;
+  background: transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Error banner */
+
+.banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding-block: var(--space-2);
+  padding-inline: var(--space-4);
+  border-radius: var(--radius);
+}
+
+.banner-error {
+  border: 1px solid var(--danger);
+  background: var(--danger-surface);
+}
+
+.banner-text {
+  margin: 0;
+}
+
+/* Add form */
+
+.add-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.add-label {
+  font-weight: 600;
+}
+
+.add-row {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.add-input {
+  flex: 1;
+  min-inline-size: 0;
+  padding-block: var(--space-1);
+  padding-inline: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  color: var(--text);
+  font: inherit;
+}
+
+.add-input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.field-error {
+  min-block-size: 1.45em;
+  margin: 0;
+  color: var(--danger);
+}
+
+/* Download table */
+
+.table-frame {
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+}
+
+.download-table {
+  inline-size: 100%;
+  border-collapse: collapse;
+}
+
+.download-table th,
+.download-table td {
+  padding-block: var(--space-2);
+  padding-inline: var(--space-3);
+  border-block-end: 1px solid var(--border);
+  text-align: start;
+  white-space: nowrap;
+}
+
+.download-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.download-table tbody tr:last-child td {
+  border-block-end: none;
+}
+
+.download-table .numeric {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.cell-name {
+  max-inline-size: 28rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cell-actions {
+  text-align: end;
+}
+
+.row-progress {
+  inline-size: 8rem;
+  accent-color: var(--accent);
+}
+
+tr[data-status="failed"] .cell-status {
+  color: var(--danger);
+}
+
+tr[data-status="completed"] .cell-status {
+  color: var(--text-muted);
+}
+
+.empty {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.load-more {
+  align-self: center;
+  margin-block-start: var(--space-3);
+}
+
+.visually-hidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

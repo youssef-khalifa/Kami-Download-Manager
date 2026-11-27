@@ -1,0 +1,73 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/protocol",
+    "crates/engine",
+    "crates/ipc",
+    "crates/host",
+    "app/src-tauri",
+    "app/ui",
+]
+# The interface only builds for wasm32 (through Trunk), so plain `cargo build` and
+# `cargo test` at the root leave it out.
+default-members = [
+    "crates/protocol",
+    "crates/engine",
+    "crates/ipc",
+    "crates/host",
+    "app/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+[workspace.dependencies]
+sluice-protocol = { path = "crates/protocol" }
+sluice-engine = { path = "crates/engine" }
+sluice-ipc = { path = "crates/ipc" }
+
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", default-features = false }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-appender = "0.2.5"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream", "charset", "system-proxy"] }
+url = "2.5.9"
+percent-encoding = "2.3"
+dirs = "7.0.0"
+windows-sys = "0.61.2"
+# The engine's COM calls (IAttachmentExecute); the same version Tauri already compiles.
+windows = "0.62.2"
+tempfile = "3"
+fastrand = "2.5.0"
+bytes = "1.12.2"
+# CancellationToken for pause, remove and shutdown; already in the lock file through Tauri.
+tokio-util = "0.7.20"
+sha2 = "0.10.9"
+
+tauri = { version = "2.12.7", features = ["tray-icon"] }
+tauri-build = { version = "2.7.6", features = [] }
+tauri-plugin-single-instance = "2.5.5"
+
+leptos = { version = "0.8.23", features = ["csr"] }
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+js-sys = "0.3.107"
+console_error_panic_hook = "0.1.7"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.release.package.sluice-ui]
+opt-level = "z"
