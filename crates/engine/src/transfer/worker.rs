@@ -95,7 +95,11 @@ impl Worker {
             return Some(piece);
         }
         map.release(self.idx);
-        let claim = map.claim(config.min_segment_bytes)?;
+        let claim = map.claim(config.min_segment_bytes);
+        if map.take_split() {
+            self.session.want_checkpoint();
+        }
+        let claim = claim?;
         self.idx = claim.idx;
         self.tries = 0;
         map.next_piece(claim.idx, size)
@@ -107,7 +111,7 @@ impl Worker {
             from,
             to,
             first: false,
-            known_total: session.known_total,
+            known: session.identity.known(),
         };
         let fetched = session
             .requester
@@ -126,12 +130,28 @@ impl Worker {
                 self.receive(fetched.response, from, Some(to)).await
             }
             Verdict::Changed => Err(Stop::Changed.into()),
+            Verdict::Fatal(status) => Err(self.refused(status)),
             // Only an opening request can get the other answers.
             _ => Err(Attempt::Retry(Failure::status(
                 fetched.response.status().as_u16(),
                 None,
                 false,
             ))),
+        }
+    }
+
+    /// A final status for a later piece. A signed address that a redirect gave can expire
+    /// during a long download (P1). So when the session's address came from a redirect, a 401,
+    /// 403 or 410 ends the session, to resume from the added address with a fresh redirect.
+    /// That counts as a failed attempt, so a server that keeps refusing still fails the
+    /// download. Any other final status fails it at once.
+    fn refused(&self, status: u16) -> Attempt {
+        if !(self.session.redirected && matches!(status, 401 | 403 | 410)) {
+            return Stop::Fail(failure::status_error(status)).into();
+        }
+        match self.session.count(&Failure::status(status, None, false)) {
+            Ok(()) => Stop::Refresh.into(),
+            Err(stop) => stop.into(),
         }
     }
 

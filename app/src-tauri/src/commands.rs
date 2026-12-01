@@ -1,4 +1,4 @@
-//! Day-1 Tauri commands (API design, surface A). Each takes no argument or one named `req`,
+//! The Tauri commands (API design, surface A). Each takes no argument or one named `req`,
 //! returns the value itself, and rejects with an `ErrorBody`.
 
 use sluice_engine::{DownloadId, ListQuery, NewDownload};
@@ -57,6 +57,25 @@ pub async fn remove_download(
         .remove(DownloadId(req.id), req.delete_file)
         .await?;
     Ok(())
+}
+
+/// `active` at once, whatever the queue's limit; `conflict` for a completed download.
+#[tauri::command]
+pub async fn start_download(
+    state: State<'_, AppState>,
+    req: DownloadRef,
+) -> Result<DownloadView, CommandError> {
+    Ok(dto::view(&state.engine.start(DownloadId(req.id)).await?))
+}
+
+/// `paused`, once the transfer has stopped and saved its progress; `conflict` for a completed
+/// or failed download.
+#[tauri::command]
+pub async fn pause_download(
+    state: State<'_, AppState>,
+    req: DownloadRef,
+) -> Result<DownloadView, CommandError> {
+    Ok(dto::view(&state.engine.pause(DownloadId(req.id)).await?))
 }
 
 #[tauri::command]

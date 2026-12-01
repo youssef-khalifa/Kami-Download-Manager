@@ -46,6 +46,10 @@ pub enum Fault {
     StallAfter(u64),
     /// Send this many bytes more than the range says; `Content-Length` counts them.
     Overrun(u64),
+    /// Read the request and answer nothing until [`Server::release`] or the client leaves.
+    Silent,
+    /// Answer with the range one byte further on than asked, and say so.
+    WrongRange,
 }
 
 #[derive(Debug, Clone)]
@@ -62,9 +66,18 @@ pub struct Resource {
     etag: Option<String>,
     last_modified: Option<String>,
     content_disposition: Option<String>,
+    content_type: Option<String>,
     ranges: bool,
     lying: bool,
     rate: Option<u64>,
+    /// `If-Range` with another version gets the whole file.
+    if_range: bool,
+    /// `Content-Length` is sent; without it a body ends when the connection closes.
+    length: bool,
+    /// Every request gets a new ETag, `"v<n>"` for the path's n-th request.
+    changing: bool,
+    /// Every answer gets its own Last-Modified; the ETag stays.
+    restamped: bool,
 }
 
 impl Resource {
@@ -84,10 +97,47 @@ impl Resource {
             etag: Some("\"v1\"".into()),
             last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".into()),
             content_disposition: None,
+            content_type: Some("application/octet-stream".into()),
             ranges: true,
             lying: false,
             rate: None,
+            if_range: true,
+            length: true,
+            changing: false,
+            restamped: false,
         }
+    }
+
+    /// Sends this `Content-Type`, or none.
+    pub fn content_type(mut self, value: Option<&str>) -> Self {
+        self.content_type = value.map(str::to_owned);
+        self
+    }
+
+    /// Serves the range asked for even when `If-Range` names another version, as some
+    /// servers do.
+    pub fn ignoring_if_range(mut self) -> Self {
+        self.if_range = false;
+        self
+    }
+
+    /// Sends no `Content-Length`: the body ends when the server closes the connection.
+    pub fn without_length(mut self) -> Self {
+        self.length = false;
+        self
+    }
+
+    /// Gives every request a new ETag, as if the file were replaced each time.
+    pub fn changing(mut self) -> Self {
+        self.changing = true;
+        self
+    }
+
+    /// Stamps every answer with its own Last-Modified while the ETag stays the same, as servers
+    /// of generated files do with the time of each answer.
+    pub fn restamped(mut self) -> Self {
+        self.restamped = true;
+        self
     }
 
     pub fn etag(mut self, etag: Option<&str>) -> Self {
@@ -397,6 +447,8 @@ enum Plan {
         len: u64,
         cut: Option<Cut>,
     },
+    /// No answer at all ([`Fault::Silent`]).
+    Silent,
 }
 
 #[derive(Clone, Copy)]
@@ -472,11 +524,25 @@ fn decide(shared: &Shared, request: &Request, connection: usize) -> (Plan, usize
         }) => {
             *served += 1;
             let fault = nth.remove(&*served).or_else(|| faults.pop_front());
-            file_plan(resource, fault, request)
+            let mut resource = resource.clone();
+            if resource.changing {
+                resource.etag = Some(format!("\"v{served}\""));
+            }
+            if resource.restamped {
+                let n = *served;
+                resource.last_modified = Some(format!(
+                    "Wed, 21 Oct 2015 {:02}:{:02}:{:02} GMT",
+                    n / 3600 % 24,
+                    n / 60 % 60,
+                    n % 60
+                ));
+            }
+            file_plan(&resource, fault, request)
         }
     };
     let status = match &plan {
         Plan::Empty { status, .. } | Plan::Body { status, .. } => *status,
+        Plan::Silent => 0,
     };
     let header = |name: &str| request.header(name).map(str::to_owned);
     state.log.push(Logged {
@@ -514,21 +580,27 @@ fn file_plan(resource: &Resource, fault: Option<Fault>, request: &Request) -> Pl
             headers,
         };
     }
+    if matches!(fault, Some(Fault::Silent)) {
+        return Plan::Silent;
+    }
+    let lying = resource.lying || matches!(fault, Some(Fault::WrongRange));
     let total = resource.len();
     let wanted = request
         .header("range")
         .filter(|_| resource.ranges)
         .filter(|_| {
-            request
-                .header("if-range")
-                .is_none_or(|validator| resource.validator_matches(validator))
+            !resource.if_range
+                || request
+                    .header("if-range")
+                    .is_none_or(|validator| resource.validator_matches(validator))
         })
         .and_then(|range| parse_range(range, total));
-    let mut headers = vec![("Content-Type", "application/octet-stream".to_owned())];
+    let mut headers = Vec::new();
     if resource.ranges {
         headers.push(("Accept-Ranges", "bytes".to_owned()));
     }
     for (name, value) in [
+        ("Content-Type", &resource.content_type),
         ("ETag", &resource.etag),
         ("Last-Modified", &resource.last_modified),
         ("Content-Disposition", &resource.content_disposition),
@@ -545,7 +617,7 @@ fn file_plan(resource: &Resource, fault: Option<Fault>, request: &Request) -> Pl
             };
         }
         Some(Ok((first, last))) => {
-            let (first, last) = if resource.lying {
+            let (first, last) = if lying {
                 if last + 1 < total {
                     (first + 1, last + 1)
                 } else {
@@ -565,7 +637,11 @@ fn file_plan(resource: &Resource, fault: Option<Fault>, request: &Request) -> Pl
         Some(Fault::StallAfter(after)) => (len, Some(Cut::Stall(after))),
         _ => (len, None),
     };
-    headers.push(("Content-Length", len.to_string()));
+    if resource.length {
+        headers.push(("Content-Length", len.to_string()));
+    } else {
+        headers.push(("Connection", "close".to_owned()));
+    }
     Plan::Body {
         status,
         headers,
@@ -651,6 +727,15 @@ async fn send(
             len,
             cut,
         } => (status, headers, Some((resource, from, len, cut))),
+        Plan::Silent => {
+            let mut probe = [0u8; 1];
+            tokio::select! {
+                _ = tokio::time::timeout(STALL_LIMIT, shared.released.notified()) => {}
+                _ = reader.read(&mut probe) => {}
+            }
+            finish();
+            return false;
+        }
     };
     if body.is_none() {
         headers.push(("Content-Length", "0".to_owned()));
@@ -707,7 +792,8 @@ async fn send(
             }
             false
         }
-        _ => true,
+        // Without Content-Length, closing the connection is what ends the body.
+        _ => resource.length,
     };
     finish();
     keep_open

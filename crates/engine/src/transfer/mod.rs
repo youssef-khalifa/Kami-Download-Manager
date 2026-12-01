@@ -9,6 +9,7 @@ mod failure;
 mod fetch;
 mod finish;
 pub mod part_file;
+pub(crate) mod progress;
 pub mod request;
 pub mod segments;
 mod session;

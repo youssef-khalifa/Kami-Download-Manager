@@ -231,4 +231,39 @@ mod tests {
             "a locked name is never replaced"
         );
     }
+
+    #[test]
+    fn encoded_separators_and_controls_cannot_escape_the_folder() {
+        let script = Url::parse("https://cdn.example.org/files/download.php?id=3").unwrap();
+        assert_eq!(
+            server_name(
+                false,
+                Some("attachment; filename*=UTF-8''..%2F..%2Fwindows%5Csystem32%5Cevil.dll"),
+                &script
+            )
+            .as_deref(),
+            Some("evil.dll"),
+            "percent-encoded / and \\ are separators too"
+        );
+        assert_eq!(
+            server_name(
+                false,
+                Some("attachment; filename*=UTF-8''%2E%2E%5C%2E%2E%5C"),
+                &script
+            )
+            .as_deref(),
+            Some("download.php"),
+            "nothing usable is left, so the address names the file"
+        );
+        assert_eq!(
+            server_name(
+                false,
+                Some("attachment; filename*=UTF-8''report%00.exe.txt"),
+                &script
+            )
+            .as_deref(),
+            Some("report_.exe.txt"),
+            "a NUL cannot cut the name short"
+        );
+    }
 }

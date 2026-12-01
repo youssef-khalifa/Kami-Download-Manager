@@ -74,4 +74,57 @@ mod tests {
             "details stay in the log"
         );
     }
+
+    #[test]
+    fn start_and_pause_refusals_keep_their_codes() {
+        let wrong = CommandError::from(EngineError::WrongStatus {
+            id: sluice_engine::DownloadId(41),
+            status: sluice_protocol::DownloadStatus::Completed,
+        });
+        assert_eq!(
+            serde_json::to_value(&wrong).unwrap(),
+            json!({ "code": "conflict", "message": "download 41 is completed", "field": "id" })
+        );
+        let stopped = serde_json::to_value(CommandError::from(EngineError::Stopped)).unwrap();
+        assert_eq!(stopped["code"], ErrorCode::AppUnavailable.as_str());
+    }
+
+    #[test]
+    fn every_command_is_granted_to_the_main_window() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
+        let granted: Vec<&str> = capability["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        for command in sluice_protocol::ui::command::ALL {
+            let permission = format!("allow-{}", command.replace('_', "-"));
+            assert!(
+                granted.contains(&permission.as_str()),
+                "{permission} is missing"
+            );
+        }
+    }
+
+    /// AC-02: `generate_handler!` registers exactly the commands of the protocol. The macro
+    /// leaves nothing to inspect at run time, so the test reads its list in `main.rs`.
+    #[test]
+    fn every_command_has_a_handler_and_every_handler_a_command() {
+        let main = include_str!("main.rs");
+        let open = "generate_handler![";
+        let list = &main[main.find(open).expect("main.rs registers handlers") + open.len()..];
+        let list = &list[..list.find(']').unwrap()];
+        let mut handled: Vec<&str> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.strip_prefix("commands::").unwrap_or(entry))
+            .collect();
+        handled.sort_unstable();
+        let mut commands = sluice_protocol::ui::command::ALL.to_vec();
+        commands.sort_unstable();
+        assert_eq!(handled, commands);
+    }
 }

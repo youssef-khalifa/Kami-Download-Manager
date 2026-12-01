@@ -16,7 +16,7 @@ Q6, Q7, Q9 and Q10 come from the onboarding list. Q11 (split) is folded into Q9.
 | --- | --- | --- | --- |
 | Q6 | Next queued of a queue: `WHERE queue_id = ?1 AND status = 'queued' ORDER BY queue_position, id LIMIT ?2` | scheduler, filling the Main queue | every scheduler event |
 | Q7 | Active of a queue: `count(*) WHERE queue_id = ?1 AND status = 'active'` | scheduler | every scheduler event |
-| Q9 | Checkpoint, in one transaction: replace the download's segment rows with the in-memory map, then set `received_bytes` (their sum), `attempts` and `updated_at` | transfer | every 5 s per active download, and at pause, split, completion and shutdown |
+| Q9 | Checkpoint, in one transaction: replace the download's segment rows with the in-memory map, then set `received_bytes` (their sum), `attempts` and `updated_at`. For a download of unknown size, the last checkpoint also stores the size learnt when the body ended (`total_bytes`) with the closed segment, before the rename (N7). A size other than the stored one is refused | transfer | every 5 s per active download, and at pause, split, completion and shutdown |
 | Q10 | Segments of one download, by `idx` | transfer start (resume) | per start |
 | Q11 | Split: covered by Q9. A split changes two rows of the in-memory map (one shrinks, one is new) and triggers a checkpoint at once | transfer | per split |
 | Q15 | Queued outside the queues: `WHERE status = 'queued' AND queue_id IS NULL ORDER BY id` | scheduler, when the engine opens | once per start |
@@ -27,6 +27,8 @@ Q6, Q7, Q9 and Q10 come from the onboarding list. Q11 (split) is folded into Q9.
 | Q20 | Reset to byte 0, in one transaction. Delete the segment rows; set `received_bytes` to 0; clear `total_bytes`, `resumable`, `etag`, `last_modified` and `final_url` | transfer, when the file changed (B6) or a resume answers 416 | rare |
 | Q21 | Requeue at a clean quit: `UPDATE downloads SET status = 'queued' WHERE status = 'active'` | `shutdown` (D1) | once per quit |
 | Q22 | Another row with the same target, any status: `EXISTS (... WHERE id <> ?1 AND save_dir = ?2 COLLATE NOCASE AND file_name = ?3 COLLATE NOCASE)` | `remove` with `delete_file` on a completed download (R5) | rare |
+
+As built (2026-11-29): Q11 holds. A split asks for a checkpoint, and the transfer's loop runs it on its next turn; splits close together share one checkpoint. Q20 now also runs when `start` is called on a download that failed with `checksum_mismatch`. Reason: plan Step 8, R8-3 and R8-8.
 
 ## Schema change: migration `0002_name_locked.sql`
 
@@ -51,7 +53,7 @@ The migration runner applies it in one transaction, which ends by setting `user_
 | --- | --- |
 | `downloads.name_locked` | 1 when a person or a browser chose the name: the add request carried a name hint that `sanitize` accepted (the window form with a name, browser offers that carry the browser's name). 0 when Sluice made the name from the address (context-menu offers, `--add`, the form without a name). Only an unlocked download takes the server's name (Q17), and only before its first byte |
 | `downloads.attempts` | Now used: failures in a row across the download's connections without a new byte. It returns to 0 when bytes arrive, is written at each checkpoint, and is cleared by `start` from `failed`. At 10 the download fails |
-| `downloads.final_url`, `resumable`, `etag`, `last_modified`, `content_type`, `total_bytes` | Written from the first answer (Q16) and cleared by a reset (Q20). A value longer than its column allows is not stored and the column stays null (the API design's limits) |
+| `downloads.final_url`, `resumable`, `etag`, `last_modified`, `content_type`, `total_bytes` | Written from the first answer (Q16) and cleared by a reset (Q20). `total_bytes` is also written by the last checkpoint (Q9) of a download of unknown size (N7). A value longer than its column allows is not stored and the column stays null (the API design's limits) |
 | `downloads.error_code`, `error_message` | Can now hold `network`, `http_status`, `disk_full`, `checksum_mismatch` and `blocked`. No `CHECK` lists the codes, so a code written by a newer build reads back as `internal` |
 | `segments.*` | Written only by Q16 and Q9. Deleted by Q19 (they mean nothing after completion) and Q20 (reset). Before writing, the store refuses a segment list whose rows overlap, leave the file's bounds, or break `start_offset + received <= end_offset` |
 
@@ -84,9 +86,26 @@ Unchanged:
 | --- | --- | --- |
 | Checkpoint (Q9) | 1. `sync_data` on the part file. 2. The transaction | The rows never claim bytes that are not on disk. A resume downloads at most 5 s of data again |
 | First answer | 1. Rename the row (Q17) if unlocked. 2. Create the part file with `create_new`. 3. Q16 | There are no segment rows yet, so the next start is a fresh start. If its part file is already on disk, the transfer takes the next free name rather than reuse a file it may not own (R3) |
-| Completion | 1. Final sync and checksum. 2. Rename the part file to the target without replacing. 3. `IAttachmentExecute`. 4. Q19 | The row is still `active`, then `paused` at the next start (Q14), while the file is finished. Starting it again finds no part file and downloads a second copy as `name (1).ext`. The window is milliseconds wide; accepted |
+| Completion | 1. The last checkpoint (Q9), which stores the size of a download of unknown size (N7). 2. Checksum. 3. Rename the part file to the target without replacing. 4. `IAttachmentExecute`. 5. Q19 | The row is still `active`, then `paused` at the next start (Q14), while the file is finished. Starting it again finds no part file and downloads a second copy as `name (1).ext`. The window is milliseconds wide; accepted |
 | Reset (Q20) | 1. Q20. 2. Delete the part file. 3. Create a fresh one | The rows say byte 0 first, so a leftover part file is never trusted |
 | Clean quit | 1. Every transfer checkpoints. 2. Q21 | If the 3 s budget runs out first, the rows stay `active` and Q14 pauses them at the next start |
+
+As built (2026-11-29, corrected 2026-11-30): the window between the rename and Q19 includes the antivirus scan, so it is seconds wide, not milliseconds. The next start closes it when the part file is known to be gone (an error looking for it does not count, P7) and the target holds exactly the bytes received. That covers two cases:
+
+- every stored segment is complete and the target holds `total_bytes`
+- the file is empty: `total_bytes` is 0 and its first answer is stored, so `final_url` is set
+
+A download of unknown size stores its size with its closed segment at its last checkpoint, before the rename (N7), so the first case covers it. A paused one keeps its open segment and no size, so it never counts as in place: a part file renamed to the final name by hand is downloaded again, not completed.
+
+That start runs only the checksum (when one is expected), the mark and Q19. It does not download a second copy. A target of another size is someone else's file, so the download takes the next free name. Reason: plan Step 8, R8-9; Step 8 again, N4a and N4b; Step 8 third review, N7 and P7.
+
+As built (2026-11-30):
+
+- A file found in place is checked against `expected_sha256` before Q19. On a mismatch it is still marked, because it sits under its final name, and the download fails with `checksum_mismatch` (V9-1). The file then stays where it is (N9, which replaced N8's move to the part path). Its bytes were checked before the rename, so a mismatch means it is no longer what Sluice wrote, and it may be someone else's: Sluice never moves or deletes such a file (R3). The next start downloads the file again under the next free name. A file in place that cannot be read fails `io` and stays for the next start.
+- A download without ranges (`resumable` false) is finished from its part file when that file holds every byte of a known size. It is not downloaded again from byte 0 (P4). It is marked with the stored final address, as a file downloaded by requests is (P6).
+- When Q16 fails on a first answer, the part file that start created is deleted after it is closed. No orphan is left for the next start to step around (P3). A crash between creating the part file and Q16 still leaves it, as the "First answer" row says.
+
+Reason: plan Step 8 again, V9-1, P3 and P4; Step 8 third review, P6; Step 8 fourth review, N9.
 
 ## Store functions (Rust, `crates/engine/src/store/mod.rs`)
 
@@ -108,7 +127,8 @@ pub struct FirstAnswer {
 impl Store {
     pub fn next_queued(&self, queue_id: i64, limit: u32) -> Result<Vec<Download>, EngineError>;            // Q6
     pub fn count_active(&self, queue_id: i64) -> Result<u32, EngineError>;                                  // Q7
-    pub fn checkpoint(&self, id: i64, segments: &[SegmentRow], attempts: u32) -> Result<Download, EngineError>; // Q9
+    pub fn checkpoint(&self, id: i64, segments: &[SegmentRow], attempts: u32, size: Option<u64>)
+        -> Result<Download, EngineError>;                                                                   // Q9
     pub fn segments(&self, id: i64) -> Result<Vec<SegmentRow>, EngineError>;                                // Q10
     pub fn queued_outside_queues(&self) -> Result<Vec<Download>, EngineError>;                              // Q15
     pub fn record_first_answer(&self, id: i64, answer: &FirstAnswer, segments: &[SegmentRow])
@@ -128,6 +148,7 @@ impl Store {
 - `NewRow` and `Download` gain `name_locked: bool`. `DOWNLOAD_COLUMNS` lists it last.
 - `set_status` to `active` clears `error_code` and `error_message`, and clears `attempts` when the row was `failed`. `set_status` to `failed` requires an error.
 - `set_file_name` maps a unique violation (a race with an add) to `EngineError::TargetInUse`; the caller then picks the next free name.
+  As built (2026-11-29): the callers do so through `filename::store_free_name`, up to 5 tries. Reason: plan Step 8, R8-5.
 - The store does no disk I/O. Free names are chosen by `filename::unique_name` in the engine, with Q17 (a) as its `taken` check, as `add` does with Q4.
 
 ## Validation fields

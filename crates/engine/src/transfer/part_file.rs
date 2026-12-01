@@ -44,8 +44,14 @@ impl PartFile {
     /// `AlreadyExists` rather than overwrite a file that is already there.
     pub fn create(path: &Path, total: Option<u64>) -> io::Result<PartFile> {
         let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        prepare(&file, total, platform::set_sparse)?;
-        Self::spawn(file)
+        // The file is ours from here: if it cannot be used, it goes (its handle closes first).
+        let created = prepare(&file, total, platform::set_sparse).and_then(|()| Self::spawn(file));
+        if created.is_err()
+            && let Err(error) = std::fs::remove_file(path)
+        {
+            tracing::warn!(%error, "a part file that could not be prepared was left behind");
+        }
+        created
     }
 
     /// The part file a resume continues, kept as it is. Fails with `NotFound` when it is gone.
@@ -228,6 +234,18 @@ mod tests {
         assert_eq!(written.len(), 32 * 64 * 1024);
         assert!(written.iter().all(|&byte| byte == 7));
         part.close().await.unwrap();
+    }
+
+    #[test]
+    fn a_part_file_that_cannot_be_sized_is_not_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.iso.sluice-part");
+        // Past what any volume can hold, as a 5 GiB file is on FAT32.
+        assert!(PartFile::create(&path, Some(u64::MAX)).is_err());
+        assert!(
+            !path.exists(),
+            "the next start would take it for someone else's"
+        );
     }
 
     #[test]

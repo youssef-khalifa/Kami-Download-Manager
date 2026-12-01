@@ -6,7 +6,7 @@ use url::Url;
 
 /// What a request asked for, as [`classify`] needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Asked {
+pub struct Asked<'a> {
     /// First byte asked for.
     pub from: u64,
     /// End of the range (exclusive); `None` for the rest of the file.
@@ -14,8 +14,88 @@ pub struct Asked {
     /// True for the opening request of a download with no stored progress, the one that
     /// finds out whether the server supports ranges at all.
     pub first: bool,
-    /// The size an earlier answer gave; `None` when no answer has been recorded.
-    pub known_total: Option<u64>,
+    /// What the download's first answer said about the file; empty before there is one.
+    pub known: Known<'a>,
+}
+
+/// What the first answer said about the file (B6). Every later 206 must agree with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Known<'a> {
+    pub total: Option<u64>,
+    pub etag: Option<&'a str>,
+    pub last_modified: Option<&'a str>,
+    pub content_type: Option<&'a str>,
+}
+
+/// [`Known`], owned: what a session keeps of the first answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub total: Option<u64>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub content_type: Option<String>,
+}
+
+impl Identity {
+    pub fn known(&self) -> Known<'_> {
+        Known {
+            total: self.total,
+            etag: self.etag.as_deref(),
+            last_modified: self.last_modified.as_deref(),
+            content_type: self.content_type.as_deref(),
+        }
+    }
+}
+
+impl Known<'_> {
+    /// True when `answer` describes another file than the first answer did (B6).
+    ///
+    /// When both carry a strong ETag, the ETags decide alone (N1): they are what `If-Range`
+    /// carries, and a server may stamp Last-Modified with the time of each answer. Otherwise a
+    /// difference in ETag (compared weakly) or in Last-Modified, where both carry one, means
+    /// another file. When no validator can be compared, so does another media type. A value
+    /// the answer leaves out proves nothing.
+    fn contradicted_by(&self, answer: &Answer<'_>) -> bool {
+        let etags = self.etag.zip(answer.etag);
+        let tags_differ = etags.is_some_and(|(known, now)| opaque_tag(known) != opaque_tag(now));
+        if etags.is_some_and(|(known, now)| is_strong(known.trim()) && is_strong(now.trim())) {
+            return tags_differ;
+        }
+        let dates = self.last_modified.zip(answer.last_modified);
+        if etags.is_none() && dates.is_none() {
+            return self
+                .content_type
+                .zip(answer.content_type)
+                .is_some_and(|(known, now)| media_type(known) != media_type(now));
+        }
+        tags_differ || dates.is_some_and(|(known, now)| !same_date(known, now))
+    }
+}
+
+/// An ETag without its weak marker, for the weak comparison of RFC 9110, section 8.8.3.2.
+fn opaque_tag(etag: &str) -> &str {
+    let etag = etag.trim();
+    etag.strip_prefix("W/").unwrap_or(etag)
+}
+
+/// The same instant in any HTTP date form, else the same text.
+fn same_date(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    // Two-digit years only need to be read the same way on both sides.
+    match (parse_http_date(a, 2000), parse_http_date(b, 2000)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// `type/subtype` in lower case, without parameters.
+fn media_type(value: &str) -> String {
+    value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
 }
 
 /// The parts of an answer that decide what happens next.
@@ -26,6 +106,9 @@ pub struct Answer<'a> {
     pub content_length: Option<u64>,
     pub location: Option<&'a str>,
     pub retry_after: Option<&'a str>,
+    pub etag: Option<&'a str>,
+    pub last_modified: Option<&'a str>,
+    pub content_type: Option<&'a str>,
 }
 
 /// What an answer means for the transfer.
@@ -126,7 +209,7 @@ fn digits_u64(text: &str) -> Option<u64> {
 /// What an answer means (API design, surface F, "Answers"). `now` and `retry_cap` read
 /// `Retry-After`.
 pub fn classify(
-    asked: &Asked,
+    asked: &Asked<'_>,
     answer: &Answer<'_>,
     now: SystemTime,
     retry_cap: Duration,
@@ -141,7 +224,7 @@ pub fn classify(
             total: answer.content_length,
         },
         200 => Verdict::Changed,
-        206 => piece(asked, answer.content_range.and_then(parse_content_range)),
+        206 => piece(asked, answer),
         301 | 302 | 303 | 307 | 308 => match answer.location {
             Some(location) => Verdict::Redirect(location.to_owned()),
             None => Verdict::Fatal(answer.status),
@@ -164,8 +247,12 @@ pub fn classify(
 }
 
 /// A 206 counts only when its range starts where asked, ends no later and has a size. On the
-/// opening request anything else means ranges cannot be trusted; later, it is retried.
-fn piece(asked: &Asked, range: Option<ContentRange>) -> Verdict {
+/// opening request anything else means ranges cannot be trusted; later, it is retried. A later
+/// 206 that contradicts the first answer (another size, validator or type) is a changed file.
+fn piece(asked: &Asked<'_>, answer: &Answer<'_>) -> Verdict {
+    if !asked.first && asked.known.contradicted_by(answer) {
+        return Verdict::Changed;
+    }
     let mismatch = if asked.first {
         Verdict::NoRanges
     } else {
@@ -174,10 +261,12 @@ fn piece(asked: &Asked, range: Option<ContentRange>) -> Verdict {
             slow_down: false,
         }
     };
-    let Some(ContentRange::Range { first, last, total }) = range else {
+    let Some(ContentRange::Range { first, last, total }) =
+        answer.content_range.and_then(parse_content_range)
+    else {
         return mismatch;
     };
-    match (asked.known_total, total) {
+    match (asked.known.total, total) {
         (Some(known), Some(total)) if known != total => return Verdict::Changed,
         (None, None) => return mismatch,
         _ => {}
@@ -384,12 +473,15 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
     const CAP: Duration = Duration::from_secs(600);
 
-    fn asked(from: u64, to: Option<u64>, first: bool, known_total: Option<u64>) -> Asked {
+    fn asked(from: u64, to: Option<u64>, first: bool, known_total: Option<u64>) -> Asked<'static> {
         Asked {
             from,
             to,
             first,
-            known_total,
+            known: Known {
+                total: known_total,
+                ..Known::default()
+            },
         }
     }
 
@@ -400,15 +492,185 @@ mod tests {
             content_length: None,
             location: None,
             retry_after: None,
+            etag: None,
+            last_modified: None,
+            content_type: None,
         }
     }
 
-    fn opening() -> Asked {
+    fn opening() -> Asked<'static> {
         asked(0, Some(1024), true, None)
     }
 
-    fn later() -> Asked {
+    fn later() -> Asked<'static> {
         asked(1024, Some(2048), false, Some(4096))
+    }
+
+    /// [`later`] after a first answer that said `known` (with its size of 4096).
+    fn later_of(known: Known<'static>) -> Asked<'static> {
+        Asked {
+            known: Known {
+                total: Some(4096),
+                ..known
+            },
+            ..later()
+        }
+    }
+
+    /// The 206 that [`later`] asks for.
+    fn later_piece() -> Answer<'static> {
+        Answer {
+            content_range: Some("bytes 1024-2047/4096"),
+            ..answer(206)
+        }
+    }
+
+    const ACCEPTED: Verdict = Verdict::Piece {
+        from: 1024,
+        to: 2048,
+        total: Some(4096),
+    };
+
+    #[test]
+    fn a_later_206_with_another_validator_is_a_changed_file() {
+        let now = SystemTime::now();
+        let strong = later_of(Known {
+            etag: Some("\"v1\""),
+            ..Known::default()
+        });
+        let same = Answer {
+            etag: Some("\"v1\""),
+            ..later_piece()
+        };
+        assert_eq!(classify(&strong, &same, now, CAP), ACCEPTED);
+        let other = Answer {
+            etag: Some("\"v2\""),
+            ..later_piece()
+        };
+        assert_eq!(classify(&strong, &other, now, CAP), Verdict::Changed);
+        // Weak comparison: the weak form of the same tag is the same file.
+        let weakened = Answer {
+            etag: Some("W/\"v1\""),
+            ..later_piece()
+        };
+        assert_eq!(classify(&strong, &weakened, now, CAP), ACCEPTED);
+        // A weak ETag alone, which If-Range cannot carry, still tells a new file.
+        let weak = later_of(Known {
+            etag: Some("W/\"a1\""),
+            ..Known::default()
+        });
+        let replaced = Answer {
+            etag: Some("W/\"b2\""),
+            ..later_piece()
+        };
+        assert_eq!(classify(&weak, &replaced, now, CAP), Verdict::Changed);
+        // An answer without an ETag cannot be compared on it.
+        assert_eq!(classify(&strong, &later_piece(), now, CAP), ACCEPTED);
+
+        let dated = later_of(Known {
+            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            ..Known::default()
+        });
+        let same_instant = Answer {
+            last_modified: Some("Wednesday, 21-Oct-15 07:28:00 GMT"),
+            ..later_piece()
+        };
+        assert_eq!(classify(&dated, &same_instant, now, CAP), ACCEPTED);
+        let newer = Answer {
+            last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+            ..later_piece()
+        };
+        assert_eq!(classify(&dated, &newer, now, CAP), Verdict::Changed);
+
+        // The opening request has nothing to compare with.
+        let first = Answer {
+            content_range: Some("bytes 0-1023/4096"),
+            etag: Some("\"v9\""),
+            ..answer(206)
+        };
+        assert!(matches!(
+            classify(&opening(), &first, now, CAP),
+            Verdict::Piece { .. }
+        ));
+    }
+
+    /// N1: two strong ETags decide alone. A server may stamp Last-Modified with the time of
+    /// each answer, and the same strong ETag is still the same file.
+    #[test]
+    fn two_strong_etags_decide_without_the_date() {
+        let now = SystemTime::now();
+        let known = later_of(Known {
+            etag: Some("\"v1\""),
+            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            ..Known::default()
+        });
+        let restamped = Answer {
+            etag: Some("\"v1\""),
+            last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+            ..later_piece()
+        };
+        assert_eq!(
+            classify(&known, &restamped, now, CAP),
+            ACCEPTED,
+            "the same strong ETag with another date"
+        );
+        let replaced = Answer {
+            etag: Some("\"v2\""),
+            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            ..later_piece()
+        };
+        assert_eq!(
+            classify(&known, &replaced, now, CAP),
+            Verdict::Changed,
+            "another strong ETag with the same date"
+        );
+        // A weak ETag on either side does not prove the same bytes, so the date still counts.
+        let weakened = Answer {
+            etag: Some("W/\"v1\""),
+            last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT"),
+            ..later_piece()
+        };
+        assert_eq!(
+            classify(&known, &weakened, now, CAP),
+            Verdict::Changed,
+            "a weak ETag with another date"
+        );
+    }
+
+    #[test]
+    fn without_validators_the_media_type_decides() {
+        let now = SystemTime::now();
+        let typed = later_of(Known {
+            content_type: Some("application/zip"),
+            ..Known::default()
+        });
+        let html = Answer {
+            content_type: Some("text/html; charset=utf-8"),
+            ..later_piece()
+        };
+        assert_eq!(classify(&typed, &html, now, CAP), Verdict::Changed);
+        let same = Answer {
+            content_type: Some("Application/ZIP; name=a.zip"),
+            ..later_piece()
+        };
+        assert_eq!(classify(&typed, &same, now, CAP), ACCEPTED);
+        assert_eq!(
+            classify(&typed, &later_piece(), now, CAP),
+            ACCEPTED,
+            "no type to compare"
+        );
+        // With a validator to compare, the media type is not consulted.
+        let validated = later_of(Known {
+            etag: Some("\"v1\""),
+            content_type: Some("application/zip"),
+            ..Known::default()
+        });
+        let retyped = Answer {
+            etag: Some("\"v1\""),
+            content_type: Some("application/x-zip-compressed"),
+            ..later_piece()
+        };
+        assert_eq!(classify(&validated, &retyped, now, CAP), ACCEPTED);
     }
 
     #[test]
@@ -735,6 +997,43 @@ mod tests {
             referer_for(&with_login, &same).as_deref(),
             Some("https://example.org/p"),
             "credentials never leave"
+        );
+    }
+
+    #[test]
+    fn numbers_at_the_u64_limit_never_overflow() {
+        let max = u64::MAX;
+        assert_eq!(
+            parse_content_range(&format!("bytes 0-{}/{max}", max - 1)),
+            Some(ContentRange::Range {
+                first: 0,
+                last: max - 1,
+                total: Some(max)
+            })
+        );
+        for overflowing in [
+            "bytes 0-18446744073709551616/*",
+            "bytes 0-1/18446744073709551616",
+            "bytes */18446744073709551616",
+        ] {
+            assert_eq!(parse_content_range(overflowing), None, "{overflowing}");
+        }
+        // A range that ends on the last byte a u64 can number has no end offset to give.
+        let at_the_limit = Answer {
+            content_range: Some("bytes 0-18446744073709551615/*"),
+            ..answer(206)
+        };
+        assert_eq!(
+            classify(
+                &asked(0, None, false, Some(4096)),
+                &at_the_limit,
+                SystemTime::now(),
+                CAP
+            ),
+            Verdict::Retry {
+                after: None,
+                slow_down: false
+            }
         );
     }
 }

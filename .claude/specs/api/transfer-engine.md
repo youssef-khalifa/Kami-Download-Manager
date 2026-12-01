@@ -29,9 +29,11 @@ Existing codes get new uses:
 | Code | New use |
 | --- | --- |
 | `conflict` | `start_download` on a completed download; `pause_download` on a completed or failed one |
-| `io` | A disk error while writing, other than a full disk (`DownloadView.error`) |
+| `io` | A disk error while writing, other than a full disk (`DownloadView.error`). Also `start_download`'s own error when the part file of a download that failed `checksum_mismatch` cannot be deleted: the row has gone back to byte 0 (Q20) and its event has gone out (R8-8, N6) |
 | `unsupported_scheme`, `invalid_request` | A redirect to a scheme other than http(s), or to an address with a user name or password (`DownloadView.error`, from `check_url` on that hop) |
 | `app_unavailable` | `start` or `pause` after the engine has shut down (`EngineError::Stopped`) |
+
+As built (2026-11-28): `start` is refused from the moment `shutdown` begins. `pause` is refused only once `shutdown` has finished, so a pause asked while the app quits stays `paused` and is not requeued. `EngineError::Inconsistent` (a rule between rows about to break) maps to `internal`. A download whose file changed 3 times (`MAX_RESTARTS`) fails with `http_status` and the message "The file kept changing on {host} during the download". Reason: plan Step 7, T2, T10-T12.
 
 Messages keep the existing rule: English, for logs and as a fallback, with no internal detail. A message stored on a download names the host and the status, but never the path or query of an address, because those can hold tokens. Examples:
 
@@ -45,10 +47,12 @@ Messages keep the existing rule: English, for logs and as a fallback, with no in
 
 | Command (operation id) | Request `req` | Success | Errors | Permission |
 | --- | --- | --- | --- | --- |
-| `start_download` | `DownloadRef` | `DownloadView` | `not_found`, `conflict`, `database`, `app_unavailable` | `allow-start-download` |
+| `start_download` | `DownloadRef` | `DownloadView` | `not_found`, `conflict`, `io`, `database`, `app_unavailable` | `allow-start-download` |
 | `pause_download` | `DownloadRef` | `DownloadView` | `not_found`, `conflict`, `database`, `app_unavailable` | `allow-pause-download` |
 
 Both are listed in `command::ALL`, so the build script generates their permissions. `capabilities/main.json` grants them to the `main` window only, like every other command.
+
+As built (2026-11-28): both are in `generate_handler!` (`app/src-tauri/src/main.rs`) and granted in `capabilities/main.json`. An app test checks that every command in `command::ALL` is granted to the main window. `WrongStatus` reaches the interface as `conflict` with `field: "id"`, and `Stopped` as `app_unavailable`. Reason: plan Step 7, T13.
 
 | Command | Download's status | Result |
 | --- | --- | --- |
@@ -82,7 +86,26 @@ Both are listed in `command::ALL`, so the build script generates their permissio
 | `active` | Crash or power loss | `paused` | At the next start (Q14). Nothing restarts by itself after a crash |
 | any | `remove_download` | (row gone) | |
 
+As built (2026-11-29):
+
+- `start` of a download that failed with `checksum_mismatch` first resets its progress (Q20) and deletes its part file, so it downloads again from byte 0 (R8-8).
+- A `start` that arrives after a transfer stored `failed` or `completed`, but before the scheduler joined its task, waits for the join and is then answered like any other start (R8-7).
+
+Reason: plan Step 8.
+
 The phases inside `active` (connecting, transferring, retrying, checking, saving) are runtime state and are not sent in version 1.
+
+As built (2026-11-28):
+
+- `pause_download` on an active download replies once the transfer has stopped and the row is `paused`. A command for a download whose transfer is still stopping waits and then runs in order, so pause, start, pause in quick succession ends `paused`.
+- `remove_download` stops a running transfer first, then deletes (R5). A row being removed is never restarted.
+- A transfer task that panics leaves its row `failed` with an internal error, not `active` for good.
+- At shutdown each stopped transfer's row is requeued on its own, with its event. Q21 then catches any row still `active`.
+- An engine dropped without `shutdown` stops its transfers. Their rows stay `active`, and Q14 pauses them at the next open, as after a crash.
+- A download that cannot resume restarts from byte 0 after a failure. New bytes reset the failure count only for resumable downloads, so a non-resumable one cannot loop forever.
+- A changed file restarts with a fresh ranged opening request, not by reusing the 200 body. After 3 restarts it fails with `http_status`.
+
+Reason: plan Step 7, T10-T12.
 
 ### Event added: `downloads:progress`
 
@@ -97,6 +120,8 @@ The phases inside `active` (connecting, transferring, retrying, checking, saving
 - `received_bytes` at each checkpoint (every 5 s while active)
 
 So the window needs no change to show progress; `downloads:progress` adds live speed and time left. When the interface falls behind, progress ticks are dropped, because the next tick replaces them. Unlike `downloads:changed`, no resync is sent.
+
+As built (2026-11-28): `events.rs` maps engine events to interface events in a pure function, `interface_event`, so `downloads:progress` has a test. A lagged receiver still sends `resync`, because a lag can drop `downloads:changed` events too. Reason: plan Step 7, T13.
 
 ### DTOs (`sluice-protocol`)
 
@@ -245,6 +270,22 @@ The app calls `shutdown` on `RunEvent::Exit` and waits at most 3 s. Anything not
 
 While at least one transfer runs, the engine asks Windows not to sleep (`ES_CONTINUOUS | ES_SYSTEM_REQUIRED`, B14). The display may still turn off.
 
+As built (2026-11-28):
+
+- `Engine::keeping_awake(&self) -> bool` is new. It says whether Sluice is asking Windows not to sleep. B14 needs a test, and the system-wide power state also counts other processes. The interface can show it too.
+- `TransferConfig` lives in `crates/engine/src/transfer/mod.rs`, not `engine.rs`, next to the code that reads it. `EngineConfig.transfer` uses it. Fields and defaults match the block above.
+- `start` is refused from the moment `shutdown` begins; `pause` only once it has finished (`EngineError::Stopped` in both cases).
+- `pause` of an active download returns once the transfer has stopped and the row is `paused`.
+- `remove` goes through the scheduler: stop first, then delete (R5). It works after `shutdown` too.
+- `shutdown` requeues each stopped transfer's row on its own, with its event; Q21 then catches any row still `active`.
+- New store query Q23, `Store::queue_max_active`, gives a queue's `max_active`.
+- `remove_file_if_present` moved from `engine.rs` to `scheduler.rs`.
+- Attachment Services runs on one long-lived STA thread (`platform::Service`) that saves files in turn. A new apartment per save made SHELL32 end the test process with 0xC0000409 in 9 of 10 runs. Saves of files that finish together now wait for each other's antivirus scan.
+- Paths in `platform.rs` go through `canonicalize` into the `\\?\` form. A file that is gone after a clean scan counts as `Blocked`.
+- `SLUICE_DOWNLOAD_DIR` (app only): `main()` reads it and passes it through `Startup`. It sets `EngineConfig.default_download_dir`. An empty value counts as unset. The engine never reads the environment.
+
+Reason: plan Step 7, T10-T14.
+
 ## F. Requests Sluice sends (new)
 
 The HTTP requests of a transfer. The engine builds one transfer client (`http.rs`):
@@ -254,6 +295,8 @@ The HTTP requests of a transfer. The engine builds one transfer client (`http.rs
 - the system proxy
 - connect timeout 15 s
 - automatic redirects and the automatic Referer turned off, because the engine handles both (below)
+
+As built (2026-11-28): loopback addresses (`127.0.0.0/8`, `::1`, `localhost` and `*.localhost`) bypass every proxy, the system's and the environment's, as browsers do. There are two clients, `transfer_client(connect_timeout, proxy)` and the check `is_loopback`, in `http.rs`; they replace `http::build_client`. Reason: plan Step 7, T10-T11.
 
 ### Headers
 
@@ -276,7 +319,7 @@ The engine follows 301, 302, 303, 307 and 308 with a `Location` itself:
 - At most 10 hops (`max_redirects`). An eleventh fails the download with `http_status`.
 - Every hop is a GET with the same `Range` and `If-Range`.
 - Each hop counts against its own host's connection limit.
-- The last address is stored as `final_url` and used for the rest of the session. After a restart, requests begin again at `url`, so signed redirects are fresh.
+- The last address is stored as `final_url` and used for the rest of the session. After a restart, requests begin again at `url`, so signed redirects are fresh. A 401, 403 or 410 to a later piece at a redirected address does the same without a restart (see Answers, P1).
 
 ### Answers
 
@@ -297,11 +340,39 @@ The engine follows 301, 302, 303, 307 and 308 with a `Location` itself:
 
 A 200 body with neither a length nor chunked encoding ends when the connection closes (the HTTP/1.0 rule).
 
+As built (2026-11-28):
+
+- An opening 206 whose `Content-Range` total is `*` counts as no range support.
+- A changed file (200 to an `If-Range` request, or a different total) restarts with a fresh ranged opening request, not by reusing the 200 body.
+- `If-Range` goes out whenever a strong validator is stored; no separate flag decides it.
+- The wait for response headers is bounded by `stall_window`.
+- After a 429 or 503 the connection leaves. The ramp cap drops to the running count and does not grow while the host is held (B8).
+- The free-space check runs on a fresh start only.
+- `Retry-After` and `If-Range` dates are read by an HTTP-date parser in `request.rs`; no date crate is added.
+
+Reason: plan Step 7, T1-T11.
+
+As built (2026-11-29), after the Step 8 review (R8-1, R8-2):
+
+- Every 206 after the first answer is compared with what the first answer said. The ETag is compared weakly (`W/"x"` and `"x"` are the same tag), and Last-Modified is compared as an instant in any HTTP date form, each where both answers carry one. When neither can be compared, the media type is (`type/subtype`, without parameters or case). A difference counts as a changed file: a restart from byte 0 (B6), with the log line "the file changed on the server; starting again from byte 0". This also catches a server that ignores `If-Range`, a file with only a weak ETag, and a file with no validator at all whose type changed.
+- A value the answer leaves out proves nothing; only a value that differs counts.
+
+Reason: plan Step 8, R8-1 and R8-4.
+
+As built (2026-11-30), after the second review (N1, P1):
+
+- When both answers carry a strong ETag (the validator `If-Range` sends), the ETag alone decides. The same strong tag with another Last-Modified is the same file, because some servers stamp Last-Modified with the time of each answer. Otherwise a weak-ETag difference or a date difference counts as a changed file. With neither, the media type decides.
+- Sometimes a 401, 403 or 410 answers a later piece, and the session's address came from a redirect (it differs from the added `url`). That counts as a failed attempt. The transfer saves its progress and resumes from the added `url`, so the redirect is fetched afresh, which is what an expired signed address needs. Each refresh counts against the failure limit. The first request of a start, fresh or resumed, that gets a final status still fails at once with `http_status`.
+
+Reason: plan Step 8 again, N1 and P1.
+
+As built (2026-11-29): a finished file that is gone after the scan is `blocked`, whatever Attachment Services reported. The zone-stream fallback never creates a missing file. `ERROR_VIRUS_INFECTED` and `ERROR_VIRUS_DELETED` from `Save` also mean `blocked`. Reason: plan Step 8, R8-2.
+
 ### Retries and limits
 
 - **Back-off:** full jitter, a random wait between 0 and min(60 s, 1 s × 2ⁿ), where n counts this piece's failures.
 - **Failure:** 10 failures in a row across the download's connections, without a new byte, fail the download. The code is the last failure's (`network` or `http_status`).
-- **Connections per download:** at most `max_connections`, and at most one per MiB still missing (rounded up).
+- **Connections per download:** at most `max_connections`, and at most one per MiB still missing (rounded up). As built (2026-11-28): the budget rounds down (`remaining / min_segment`), so no connection is left with less than a minimum segment. The per-host count of requests in flight counts requests, not sockets, because the pool can open spare idle sockets. Reason: plan Step 7, T10-T11.
 - **Connections per host:** at most `max_connections_per_host`, across all downloads (B8).
 - **Speed:** one token bucket for all downloads, `speed_limit_bps` (0 = off), drawn as data is read.
 - **Pieces:** about 2 s of data at the connection's current speed, from 1 to 32 MiB (B4).
@@ -323,6 +394,43 @@ The result goes through `filename::sanitize` and `unique_name`, so a clash gives
 | --- | --- | --- |
 | `file_name` after sanitising | at most 200 characters | At most 200 UTF-16 code units (R4), the unit NTFS counts. A character is never split |
 | Server values stored on a download | none | A value longer than its column allows is used in memory for the session and not stored: an ETag over 1,024 characters, Last-Modified over 128, Content-Type over 255, a final address over 8,192 |
+
+## Names checked against the code (2026-11-28)
+
+Every name below was compared with the code as built. Line numbers are from that date. The onboarding contract defines the names marked "onboarding"; this flow does not change them.
+
+Commands (`command::ALL`, `crates/protocol/src/ui.rs:22-32`). Each is in `generate_handler!` (`app/src-tauri/src/main.rs:74-82`) and granted as `allow-<name>` in `app/src-tauri/capabilities/main.json:9-17`:
+
+| Command | Permission | Defined in |
+| --- | --- | --- |
+| `list_downloads` | `allow-list-downloads` | onboarding |
+| `get_download` | `allow-get-download` | onboarding |
+| `add_download` | `allow-add-download` | this spec, "Commands that now do more" |
+| `remove_download` | `allow-remove-download` | this spec, "Commands that now do more" |
+| `get_settings` | `allow-get-settings` | onboarding |
+| `update_settings` | `allow-update-settings` | this spec, "Commands that now do more" |
+| `app_info` | `allow-app-info` | onboarding |
+| `start_download` | `allow-start-download` | this spec, "Commands added" |
+| `pause_download` | `allow-pause-download` | this spec, "Commands added" |
+
+Events (`event` module, `ui.rs:37-41`):
+
+| Event | Defined in |
+| --- | --- |
+| `downloads:changed` | this spec, "Event added" |
+| `settings:changed` | onboarding |
+| `browsers:changed` | onboarding |
+| `downloads:progress` | this spec, "Event added" |
+
+Error codes (`ErrorCode`, `crates/protocol/src/error.rs:10-28`, 19 in all):
+
+| Wire string | Defined in |
+| --- | --- |
+| `invalid_request`, `unsupported_scheme`, `app_unavailable`, `conflict`, `io`, `not_found`, `database`, `internal` | this spec, "Error codes added" (new uses) or the command error table |
+| `too_large`, `version_mismatch`, `unknown_type`, `capture_disabled`, `private_window`, `busy` | onboarding only; this flow does not touch them |
+| `network`, `http_status`, `disk_full`, `checksum_mismatch`, `blocked` | this spec, "Error codes added" |
+
+Engine methods (`crates/engine/src/engine.rs`): `open` (95), `data_dirs` (148), `subscribe` (152), `settings` (156), `add` (166), `list` (227), `get` (250), `start` (260), `pause` (267), `remove` (274), `shutdown` (282), `keeping_awake` (288), `update_settings` (294). All appear in section E, except `keeping_awake`, which section E gets as a note above. `data_dirs`, `subscribe`, `settings`, `list`, `get`, `add` and `update_settings` are "as before".
 
 ## Validation fields
 

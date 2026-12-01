@@ -240,14 +240,27 @@ impl Store {
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 
+    /// Q23: how many downloads of a queue may run at once (served by the primary key).
+    pub fn queue_max_active(&self, queue_id: i64) -> Result<u32, EngineError> {
+        let max: i64 = self.conn().query_row(
+            "SELECT max_active FROM queues WHERE id = ?1",
+            [queue_id],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(max).unwrap_or(1))
+    }
+
     /// Q9: replaces the download's segment rows with `segments`, then sets `received_bytes`
-    /// (their sum) and `attempts`, in one transaction. A map that does not cover the file
-    /// exactly is refused before anything is written.
+    /// (their sum) and `attempts`, in one transaction. `size` is the size of the file: for a
+    /// download of unknown size, the size learnt when its body ended, stored with the closed
+    /// segment before the file is renamed (N7). A size other than the stored one, and a map
+    /// that does not cover the file exactly, are refused before anything is written.
     pub fn checkpoint(
         &self,
         id: i64,
         segments: &[SegmentRow],
         attempts: u32,
+        size: Option<u64>,
     ) -> Result<Download, EngineError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -258,17 +271,32 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some((total, status)) = stored else {
+        let Some((stored_total, status)) = stored else {
             return Err(EngineError::NotFound(DownloadId(id)));
         };
         if status == DownloadStatus::Completed.as_str() {
             return Err(not_changed(&tx, id)?);
         }
-        check_segments(segments, total.map(to_u64))?;
+        let total = match (stored_total.map(to_u64), size) {
+            (Some(known), Some(size)) if known != size => {
+                return Err(EngineError::Inconsistent(format!(
+                    "a size of {size} bytes does not match the stored {known}"
+                )));
+            }
+            (known, size) => known.or(size),
+        };
+        check_segments(segments, total)?;
         replace_segments(&tx, id, segments)?;
         tx.execute(
-            "UPDATE downloads SET received_bytes = ?2, attempts = ?3, updated_at = ?4 WHERE id = ?1",
-            params![id, to_i64(received_sum(segments)), attempts, now_ms()],
+            "UPDATE downloads SET received_bytes = ?2, attempts = ?3, updated_at = ?4, \
+             total_bytes = ?5 WHERE id = ?1",
+            params![
+                id,
+                to_i64(received_sum(segments)),
+                attempts,
+                now_ms(),
+                total.map(to_i64)
+            ],
         )?;
         let download = query_download(&tx, id)?.ok_or(EngineError::NotFound(DownloadId(id)))?;
         tx.commit()?;

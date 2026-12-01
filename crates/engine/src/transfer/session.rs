@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use reqwest::header::{self, HeaderMap, HeaderName};
 use sluice_protocol::{DownloadStatus, ErrorBody};
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -24,13 +25,13 @@ use url::Url;
 use super::failure::{self, Attempt, Failure, Stop};
 use super::fetch::Requester;
 use super::part_file::PartFile;
-use super::request::{Asked, Verdict, backoff, if_range};
+use super::request::{Asked, Identity, Known, Verdict, backoff, if_range};
 use super::segments::SegmentMap;
 use super::worker::{self, Opening, WorkerEnd};
 use super::{Ended, Live, Shared, TransferConfig, finish};
 use crate::disposition::server_name;
 use crate::error::EngineError;
-use crate::filename::unique_name;
+use crate::filename::{store_free_name, unique_name};
 use crate::limits::{HostPermit, host_key};
 use crate::model::{Download, FirstAnswer, SegmentRow};
 use crate::{blocking, platform};
@@ -111,10 +112,13 @@ pub(super) struct Session {
     pub(super) dir: PathBuf,
     /// Where requests go: the last address of the first answer's redirects.
     pub(super) url: Url,
+    /// `url` came from a redirect, so a fresh one may replace it (P1).
+    pub(super) redirected: bool,
     host: String,
     /// The `If-Range` value.
     pub(super) validator: Option<String>,
-    pub(super) known_total: Option<u64>,
+    /// What the first answer said about the file, which every later answer must match (B6).
+    pub(super) identity: Identity,
     pub(super) resumable: bool,
     pub(super) part: PartFile,
     live: Arc<Live>,
@@ -128,9 +132,16 @@ pub(super) struct Session {
     confirmed: AtomicBool,
     /// The body of a download of unknown size has ended.
     ended: AtomicBool,
+    /// A split asked for a checkpoint (B10, Q11); splits close together share one.
+    checkpoint_wanted: Notify,
 }
 
 impl Session {
+    /// After a split: the session's loop checkpoints on its next turn.
+    pub(super) fn want_checkpoint(&self) {
+        self.checkpoint_wanted.notify_one();
+    }
+
     pub(super) fn config(&self) -> &TransferConfig {
         &self.shared.config
     }
@@ -207,6 +218,8 @@ struct Parts {
     requester: Requester,
     url: Url,
     validator: Option<String>,
+    /// The first answer's validators and type; the total comes from the map.
+    identity: Identity,
     map: SegmentMap,
     part: PartFile,
     confirmed: bool,
@@ -239,9 +252,22 @@ impl Transfer {
                         let error = failure::kept_changing(&self.download.url);
                         return Ended::Failed(self.fail(error).await);
                     }
+                    info!(
+                        id = self.download.id.0,
+                        restarts = self.restarts,
+                        "the file changed on the server; starting again from byte 0"
+                    );
                     Duration::ZERO
                 }
                 Stop::Lost(wait) => wait,
+                // The progress stays: the next session resumes it from the added address.
+                Stop::Refresh => {
+                    info!(
+                        id = self.download.id.0,
+                        "the redirected address was refused; asking the added address again"
+                    );
+                    continue;
+                }
             };
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
@@ -257,11 +283,13 @@ impl Transfer {
 
     /// One session: begin, drive the connections, then finish or clean up.
     async fn attempt(&mut self) -> Result<Download, Stop> {
-        let Begun { session, first } = self.begin().await?;
+        let Some(Begun { session, first }) = self.begin().await? else {
+            return self.finish_placed().await;
+        };
         match self.drive(&session, first).await {
             Ok(()) => self.finish(&session).await,
             Err(stop) => {
-                if matches!(stop, Stop::Cancelled | Stop::Fail(_))
+                if matches!(stop, Stop::Cancelled | Stop::Fail(_) | Stop::Refresh)
                     && let Err(error) = self.checkpoint(&session).await
                 {
                     warn!(id = session.id, ?error, "the last checkpoint failed");
@@ -274,20 +302,86 @@ impl Transfer {
         }
     }
 
-    async fn begin(&mut self) -> Result<Begun, Stop> {
+    /// A session to run, or `None` when the finished file is in place already.
+    async fn begin(&mut self) -> Result<Option<Begun>, Stop> {
         let id = self.download.id.0;
         let store = Arc::clone(&self.shared.store);
         let rows = blocking(move || store.segments(id)).await?;
-        if !rows.is_empty() || self.download.received_bytes > 0 {
-            if self.download.resumable
+        // An empty file has no rows and no bytes; its stored first answer (Q16) shows it began.
+        let empty = self.download.total_bytes == Some(0) && self.download.final_url.is_some();
+        if !rows.is_empty() || self.download.received_bytes > 0 || empty {
+            if self.placed(&rows).await? {
+                return Ok(None);
+            }
+            // Without ranges, only a part file that holds every byte can be continued (P4).
+            if (self.download.resumable || self.every_byte_stored(&rows))
                 && let Some(begun) = self.resume(&rows).await?
             {
-                return Ok(begun);
+                return Ok(Some(begun));
             }
             // Progress that cannot be continued: start over.
             self.reset().await?;
         }
-        self.fresh().await
+        self.fresh().await.map(Some)
+    }
+
+    /// Whether the part file was already renamed to the target when the app last stopped,
+    /// before Q19 (a quit during the antivirus scan): every byte of a known size is stored as
+    /// received, the part file is gone, and the target holds exactly that many bytes. A
+    /// download of unknown size stores its size only at its last checkpoint, before the rename
+    /// (N7), so a paused one never counts as placed. Only a part file known to be gone counts
+    /// as gone (P7): one that cannot be looked at is left to the resume, which reports why.
+    async fn placed(&self, rows: &[SegmentRow]) -> Result<bool, Stop> {
+        if !self.every_byte_stored(rows) {
+            return Ok(false);
+        }
+        let received = self.download.received_bytes;
+        let (part, target) = (self.download.part_path(), self.download.target_path());
+        Ok(blocking(move || {
+            Ok::<_, EngineError>(
+                matches!(part.try_exists(), Ok(false))
+                    && fs::metadata(&target)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == received),
+            )
+        })
+        .await?)
+    }
+
+    /// Every byte of a known size is stored as received.
+    fn every_byte_stored(&self, rows: &[SegmentRow]) -> bool {
+        self.download.total_bytes.is_some_and(|total| {
+            self.download.received_bytes == total
+                && SegmentMap::from_rows(Some(total), self.download.resumable, rows)
+                    .is_ok_and(|map| map.is_complete())
+        })
+    }
+
+    /// The last two steps of T11 for a file that is in place already: the mark, then Q19.
+    async fn finish_placed(&mut self) -> Result<Download, Stop> {
+        info!(
+            id = self.download.id.0,
+            "the finished file is in place; completing it"
+        );
+        let source = self
+            .download
+            .final_url
+            .clone()
+            .unwrap_or_else(|| self.download.url.clone());
+        // V9-1: the bytes were checked before the rename, but the scan that the quit cut short
+        // may have changed them. They sit under their final name, so they get the mark anyway.
+        // A mismatch leaves them there (N9): they are no longer what Sluice wrote, so they may
+        // be someone else's, and the next start takes the next free name.
+        let verified = finish::verify(&self.download, self.download.target_path()).await;
+        finish::mark(
+            self.download.target_path(),
+            source,
+            self.download.referrer.clone(),
+        )
+        .await?;
+        verified?;
+        let done = finish::complete(&self.shared, &self.download).await?;
+        self.download = done.clone();
+        Ok(done)
     }
 
     fn requester(&self) -> Requester {
@@ -305,9 +399,13 @@ impl Transfer {
             id: self.download.id.0,
             dir: PathBuf::from(&self.download.save_dir),
             host: host_key(&parts.url),
+            redirected: Url::parse(&self.download.url).map_or(true, |added| added != parts.url),
             url: parts.url,
             validator: parts.validator,
-            known_total: parts.map.total(),
+            identity: Identity {
+                total: parts.map.total(),
+                ..parts.identity
+            },
             resumable: parts.map.resumable(),
             part: parts.part,
             live: Arc::clone(&self.live),
@@ -317,6 +415,7 @@ impl Transfer {
             hold_until: Mutex::new(None),
             confirmed: AtomicBool::new(parts.confirmed),
             ended: AtomicBool::new(false),
+            checkpoint_wanted: Notify::new(),
         })
     }
 
@@ -345,7 +444,7 @@ impl Transfer {
                 from: 0,
                 to: ranged.then_some(config.piece_min_bytes),
                 first: true,
-                known_total: None,
+                known: Known::default(),
             };
             match requester
                 .fetch(&start, asked, ranged, None, &mut permit, &self.cancel)
@@ -372,15 +471,20 @@ impl Transfer {
             _ => return Err(Stop::Fail(failure::status_error(status))),
         };
         let headers = fetched.response.headers();
-        let etag = text(headers, header::ETAG);
-        let last_modified = text(headers, header::LAST_MODIFIED);
+        // Kept whole for the session, even a value too long to be stored.
+        let identity = Identity {
+            total,
+            etag: text(headers, header::ETAG),
+            last_modified: text(headers, header::LAST_MODIFIED),
+            content_type: text(headers, header::CONTENT_TYPE),
+        };
         let answer = FirstAnswer {
             final_url: Some(fetched.url.to_string()),
             total_bytes: total,
             resumable,
-            etag: etag.clone(),
-            last_modified: last_modified.clone(),
-            content_type: text(headers, header::CONTENT_TYPE),
+            etag: identity.etag.clone(),
+            last_modified: identity.last_modified.clone(),
+            content_type: identity.content_type.clone(),
         };
         let disposition = text(headers, header::CONTENT_DISPOSITION);
         let part = self.prepare(&fetched.url, disposition, total).await?;
@@ -394,7 +498,13 @@ impl Transfer {
                 self.download = download;
             }
             Err(error) => {
+                // The part file was made for this answer (R3), so it goes with it (P3).
+                let path = self.download.part_path();
                 let _ = part.close().await;
+                let removed = blocking(move || fs::remove_file(&path).map_err(EngineError::from));
+                if let Err(remove_error) = removed.await {
+                    warn!(error = %remove_error, "the part file of an answer that was not stored stays");
+                }
                 return Err(error.into());
             }
         }
@@ -402,7 +512,8 @@ impl Transfer {
         let session = self.session(Parts {
             requester,
             url: fetched.url,
-            validator: if_range(etag.as_deref(), last_modified.as_deref()),
+            validator: if_range(identity.etag.as_deref(), identity.last_modified.as_deref()),
+            identity,
             map,
             part,
             confirmed: resumable,
@@ -459,12 +570,13 @@ impl Transfer {
             let save_dir = download.save_dir.clone();
             let dir = PathBuf::from(&save_dir);
             let taken = |candidate: &str| store.target_taken_by_other(id, &save_dir, candidate);
+            let rename = |name: &str| store.set_file_name(id, name);
             if let Some(name) =
                 server_name(download.name_locked, disposition.as_deref(), &final_url)
                 && name != download.file_name
-                && let Some(unique) = unique_name(&dir, &name, taken)?
+                && let Some(renamed) = store_free_name(|| unique_name(&dir, &name, taken), rename)?
             {
-                download = store.set_file_name(id, &unique)?;
+                download = renamed;
             }
             if let Some(needed) = total.filter(|&needed| needed > 0) {
                 match platform::free_space(&dir) {
@@ -480,9 +592,11 @@ impl Transfer {
                     Ok(part) => return Ok((download, part)),
                     // Someone else's file: leave it and take the next free name.
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        let unique = unique_name(&dir, &download.file_name, taken)?
-                            .ok_or_else(|| EngineError::TargetInUse(download.target_path()))?;
-                        download = store.set_file_name(id, &unique)?;
+                        download = store_free_name(
+                            || unique_name(&dir, &download.file_name, taken),
+                            rename,
+                        )?
+                        .ok_or_else(|| EngineError::TargetInUse(download.target_path()))?;
                     }
                     Err(error) => return Err(failure::disk(&dir, &error)),
                 }
@@ -523,6 +637,12 @@ impl Transfer {
             self.download.etag.as_deref(),
             self.download.last_modified.as_deref(),
         );
+        let identity = Identity {
+            total,
+            etag: self.download.etag.clone(),
+            last_modified: self.download.last_modified.clone(),
+            content_type: self.download.content_type.clone(),
+        };
         // Requests begin again at `url`, so a signed redirect is a fresh one.
         let Ok(start) = Url::parse(&self.download.url) else {
             let _ = part.close().await;
@@ -533,11 +653,18 @@ impl Transfer {
                 .map(|(from, to)| (claim.idx, from, to))
         });
         let Some((idx, from, to)) = piece else {
-            // Every byte is there already.
+            // Every byte is there already. The mark names the address they came from (P6).
+            let url = self
+                .download
+                .final_url
+                .as_deref()
+                .and_then(|url| Url::parse(url).ok())
+                .unwrap_or(start);
             let session = self.session(Parts {
                 requester,
-                url: start,
+                url,
                 validator,
+                identity,
                 map,
                 part,
                 confirmed: true,
@@ -553,7 +680,7 @@ impl Transfer {
             from,
             to,
             first: false,
-            known_total: total,
+            known: identity.known(),
         };
         let opened = loop {
             let failure = match requester
@@ -570,6 +697,7 @@ impl Transfer {
                 Ok(fetched) => match fetched.verdict {
                     Verdict::Piece { from, to, .. } => break Ok((fetched, from, to)),
                     Verdict::Changed => break Err(Stop::Changed),
+                    Verdict::Fatal(status) => break Err(Stop::Fail(failure::status_error(status))),
                     _ => Failure::status(fetched.response.status().as_u16(), None, false),
                 },
                 Err(Attempt::Stop(stop)) => break Err(stop),
@@ -596,6 +724,7 @@ impl Transfer {
             requester,
             url: fetched.url,
             validator,
+            identity,
             map,
             part,
             confirmed: true,
@@ -661,6 +790,11 @@ impl Transfer {
                         break Err(stop);
                     }
                 }
+                () = session.checkpoint_wanted.notified() => {
+                    if let Err(stop) = self.checkpoint(session).await {
+                        break Err(stop);
+                    }
+                }
             }
         };
         session.stop.cancel();
@@ -670,7 +804,10 @@ impl Transfer {
 
     /// Q9: the part file is synced before the rows that describe it are stored.
     async fn checkpoint(&mut self, session: &Session) -> Result<(), Stop> {
-        let rows = session.map().to_rows();
+        let (rows, size) = {
+            let map = session.map();
+            (map.to_rows(), map.total())
+        };
         session
             .part
             .sync()
@@ -678,7 +815,7 @@ impl Transfer {
             .map_err(|error| failure::disk(&session.dir, &error))?;
         let store = Arc::clone(&self.shared.store);
         let (id, attempts) = (session.id, session.attempts());
-        let download = blocking(move || store.checkpoint(id, &rows, attempts)).await?;
+        let download = blocking(move || store.checkpoint(id, &rows, attempts, size)).await?;
         self.shared.emit(&download);
         self.download = download;
         Ok(())
@@ -686,13 +823,17 @@ impl Transfer {
 
     /// T11: the last checkpoint, the checksum, the final name, the security mark, then Q19.
     async fn finish(&mut self, session: &Session) -> Result<Download, Stop> {
+        // The body has ended. A download of unknown size stores its size with this last
+        // checkpoint, before the rename, so a later start can tell the finished file from a
+        // paused one (N7).
+        session.map().close_open_ended();
         self.checkpoint(session).await?;
         session
             .part
             .close()
             .await
             .map_err(|error| failure::disk(&session.dir, &error))?;
-        finish::verify(&self.download).await?;
+        finish::verify(&self.download, self.download.part_path()).await?;
         self.download = finish::put_in_place(&self.shared, self.download.clone()).await?;
         finish::mark(
             self.download.target_path(),
@@ -784,7 +925,15 @@ fn fill(session: &Arc<Session>, workers: &mut JoinSet<WorkerEnd>, ramp_cap: u32)
         let Some(permit) = session.shared.hosts.try_acquire(&session.host) else {
             return;
         };
-        let Some(claim) = session.map().claim(config.min_segment_bytes) else {
+        let (claim, split) = {
+            let mut map = session.map();
+            let claim = map.claim(config.min_segment_bytes);
+            (claim, map.take_split())
+        };
+        if split {
+            session.want_checkpoint();
+        }
+        let Some(claim) = claim else {
             return;
         };
         workers.spawn(worker::work(Arc::clone(session), claim.idx, permit, None));

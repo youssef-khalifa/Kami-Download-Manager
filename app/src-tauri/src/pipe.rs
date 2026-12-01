@@ -324,7 +324,7 @@ impl TokenBucket {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use sluice_engine::{EngineConfig, ListQuery};
+    use sluice_engine::{EngineConfig, ListQuery, TransferConfig};
     use sluice_protocol::SettingsPatch;
     use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::io::DuplexStream;
@@ -335,11 +335,15 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
+    /// An accepted offer starts its transfer at once, so the offers in these tests point at a
+    /// closed port on this machine: no test reaches the internet.
     fn harness() -> (Harness, Service) {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(EngineConfig {
             data_dir: dir.path().join("data"),
             default_download_dir: dir.path().join("downloads"),
+            transfer: TransferConfig::default(),
+            runtime: tokio::runtime::Handle::current(),
         })
         .unwrap();
         let last_count = Arc::new(AtomicU32::new(u32::MAX));
@@ -414,7 +418,7 @@ mod tests {
         assert_eq!(pong, json!({ "v": 1, "re": 2, "type": "pong" }));
 
         let result = exchange(&mut stream, json!({ "v": 1, "id": 3, "type": "offer",
-            "body": { "url": "https://example.org/files/tool.zip", "referrer": "https://example.org/", "source": "context_menu" } }))
+            "body": { "url": "http://127.0.0.1:9/files/tool.zip", "referrer": "https://example.org/", "source": "context_menu" } }))
         .await;
         assert_eq!(result["body"]["decision"], "accepted", "{result}");
         let id = result["body"]["download_id"].as_i64().unwrap();
@@ -455,14 +459,14 @@ mod tests {
         let automatic = exchange(
             &mut stream,
             json!({ "v": 1, "id": 1, "type": "offer",
-            "body": { "url": "https://example.org/a.zip", "source": "download" } }),
+            "body": { "url": "http://127.0.0.1:9/a.zip", "source": "download" } }),
         )
         .await;
         assert_eq!(automatic["body"]["decision"], "declined");
         assert_eq!(automatic["body"]["reason"]["code"], "capture_disabled");
 
         let explicit = exchange(&mut stream, json!({ "v": 1, "id": 2, "type": "offer",
-            "body": { "url": "https://example.org/a.zip", "source": "context_menu", "private_window": true } }))
+            "body": { "url": "http://127.0.0.1:9/a.zip", "source": "context_menu", "private_window": true } }))
         .await;
         assert_eq!(explicit["body"]["decision"], "accepted");
 
@@ -475,7 +479,7 @@ mod tests {
             .await
             .unwrap();
         let private = exchange(&mut stream, json!({ "v": 1, "id": 3, "type": "offer",
-            "body": { "url": "https://example.org/b.zip", "source": "download", "private_window": true } }))
+            "body": { "url": "http://127.0.0.1:9/b.zip", "source": "download", "private_window": true } }))
         .await;
         assert_eq!(private["body"]["reason"]["code"], "private_window");
 

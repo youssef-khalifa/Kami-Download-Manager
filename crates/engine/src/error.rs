@@ -20,6 +20,9 @@ pub enum EngineError {
         id: DownloadId,
         status: DownloadStatus,
     },
+    /// `start` or `pause` after `shutdown`.
+    #[error("Sluice is shutting down")]
+    Stopped,
     /// A rule between rows or values was about to break, for example a segment map that does
     /// not cover the file; nothing was written.
     #[error("inconsistent download state: {0}")]
@@ -44,6 +47,7 @@ impl EngineError {
             EngineError::Invalid(body) => body.code,
             EngineError::NotFound(_) => ErrorCode::NotFound,
             EngineError::TargetInUse(_) | EngineError::WrongStatus { .. } => ErrorCode::Conflict,
+            EngineError::Stopped => ErrorCode::AppUnavailable,
             EngineError::DatabaseTooNew { .. } | EngineError::Database(_) => ErrorCode::Database,
             EngineError::Io(_) => ErrorCode::Io,
             EngineError::Http(_) | EngineError::Task(_) | EngineError::Inconsistent(_) => {
@@ -61,6 +65,7 @@ impl EngineError {
                 ErrorBody::new(self.code(), self.to_string()).with_field("id")
             }
             EngineError::TargetInUse(_)
+            | EngineError::Stopped
             | EngineError::DatabaseTooNew { .. }
             | EngineError::Io(_) => ErrorBody::new(self.code(), self.to_string()),
             EngineError::Database(_) => ErrorBody::new(
@@ -89,5 +94,21 @@ impl EngineError {
 impl From<ErrorBody> for EngineError {
     fn from(body: ErrorBody) -> Self {
         EngineError::Invalid(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AC-03: a broken invariant is `internal`, and its details stay in the log.
+    #[test]
+    fn an_inconsistent_state_is_internal_and_keeps_its_details_out_of_the_answer() {
+        let error = EngineError::Inconsistent("segment 3 overlaps segment 4".into());
+        assert_eq!(error.code(), ErrorCode::Internal);
+        assert!(error.is_internal());
+        let body = error.to_body();
+        assert_eq!(body.code, ErrorCode::Internal);
+        assert_eq!(body.message, "Something went wrong inside Sluice");
     }
 }

@@ -5,6 +5,7 @@ use std::path::Path;
 use percent_encoding::percent_decode_str;
 use url::Url;
 
+use crate::error::EngineError;
 use crate::model::PART_EXTENSION;
 
 /// Longest name Sluice creates, in UTF-16 code units (what NTFS counts), leaving room for
@@ -180,10 +181,78 @@ pub fn unique_name<E>(
     Ok(None)
 }
 
+/// How many times [`store_free_name`] picks again after losing a name to an add.
+const NAME_TRIES: usize = 5;
+
+/// Picks the first free name (`pick`, usually [`unique_name`]) and stores it (`store`). An add
+/// can take that name between the two (the store then says `TargetInUse`); the next free name
+/// is then picked, a few times (database design, Q17). `Ok(None)` when no name is free.
+pub(crate) fn store_free_name<T>(
+    mut pick: impl FnMut() -> Result<Option<String>, EngineError>,
+    mut store: impl FnMut(&str) -> Result<T, EngineError>,
+) -> Result<Option<T>, EngineError> {
+    let mut lost = None;
+    for _ in 0..NAME_TRIES {
+        let Some(name) = pick()? else {
+            return Ok(None);
+        };
+        match store(&name) {
+            Err(EngineError::TargetInUse(path)) => lost = Some(path),
+            stored => return stored.map(Some),
+        }
+    }
+    Err(EngineError::TargetInUse(lost.unwrap_or_default()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::convert::Infallible;
+    use std::path::PathBuf;
+
+    /// R8-5: a name an add took between the check and the update gives way to the next one.
+    #[test]
+    fn a_name_taken_meanwhile_gives_way_to_the_next_free_one() {
+        let taken = RefCell::new(vec!["a.bin".to_owned()]);
+        let pick = || Ok(Some(format!("a ({}).bin", taken.borrow().len())));
+        let mut raced = false;
+        let stored = store_free_name(pick, |name| {
+            if !std::mem::replace(&mut raced, true) {
+                // An add stores this name first.
+                taken.borrow_mut().push(name.to_owned());
+                return Err(EngineError::TargetInUse(PathBuf::from(name)));
+            }
+            Ok(name.to_owned())
+        })
+        .unwrap();
+        assert_eq!(stored.as_deref(), Some("a (2).bin"));
+
+        // Every try lost: the clash is reported, after a bounded number of tries.
+        let mut tries = 0;
+        let lost = store_free_name(
+            || Ok(Some("b.bin".to_owned())),
+            |name| -> Result<(), EngineError> {
+                tries += 1;
+                Err(EngineError::TargetInUse(PathBuf::from(name)))
+            },
+        );
+        assert!(matches!(lost, Err(EngineError::TargetInUse(_))), "{lost:?}");
+        assert_eq!(tries, NAME_TRIES);
+
+        // Other errors are not retried.
+        let mut calls = 0;
+        let broken = store_free_name(
+            || Ok(Some("c.bin".to_owned())),
+            |_| -> Result<(), EngineError> {
+                calls += 1;
+                Err(EngineError::Inconsistent("broken".into()))
+            },
+        );
+        assert!(matches!(broken, Err(EngineError::Inconsistent(_))));
+        assert_eq!(calls, 1);
+        assert_eq!(store_free_name(|| Ok(None), |_| Ok(())).unwrap(), None);
+    }
 
     #[test]
     fn forbidden_characters_are_replaced() {

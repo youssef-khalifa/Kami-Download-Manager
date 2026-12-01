@@ -1,14 +1,15 @@
 //! The engine facade: the one entry point the app uses (API design, surface E).
 
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use sluice_protocol::ui::ProgressTick;
 use sluice_protocol::validate::{
     MAX_MIME_BYTES, MAX_USER_AGENT_BYTES, check_dir, check_optional_text, check_optional_url,
     check_sha256, check_url,
 };
 use sluice_protocol::{DownloadStatus, ErrorBody, Settings, SettingsPatch};
+use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tracing::{info, warn};
 
@@ -17,7 +18,9 @@ use crate::error::EngineError;
 use crate::filename;
 use crate::model::{Download, DownloadId, NewDownload};
 use crate::paths::DataDirs;
+use crate::scheduler::Scheduler;
 use crate::store::{NewRow, Store};
+use crate::transfer::{Shared, TransferConfig};
 
 const EVENT_CAPACITY: usize = 256;
 
@@ -27,6 +30,11 @@ pub struct EngineConfig {
     pub data_dir: PathBuf,
     /// Used when the settings do not name a download folder yet.
     pub default_download_dir: PathBuf,
+    /// Timings and sizes of the transfers: `TransferConfig::default()` outside tests.
+    pub transfer: TransferConfig,
+    /// Where the scheduler and the transfers run. `open` itself may run outside any runtime,
+    /// as in Tauri's `setup`.
+    pub runtime: Handle,
 }
 
 /// Changes the app forwards to the interface. The broadcast channel clones each event for
@@ -36,6 +44,9 @@ pub enum EngineEvent {
     Upserted(Arc<Download>),
     Removed(DownloadId),
     SettingsChanged(Arc<Settings>),
+    /// One batch per `progress_interval` while downloads are active, one tick each; never
+    /// empty, and nothing while idle.
+    Progress(Arc<Vec<ProgressTick>>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +75,9 @@ struct Inner {
     settings: RwLock<Settings>,
     settings_writer: AsyncMutex<()>,
     events: broadcast::Sender<EngineEvent>,
+    /// The HTTP clients and limits every transfer shares; settings changes reach it at once.
+    transfers: Arc<Shared>,
+    scheduler: Scheduler,
 }
 
 impl std::fmt::Debug for Engine {
@@ -75,8 +89,9 @@ impl std::fmt::Debug for Engine {
 }
 
 impl Engine {
-    /// Opens the store, migrates it, pauses downloads interrupted by the last shutdown and
-    /// loads the settings.
+    /// Opens the store, migrates it, pauses downloads interrupted by the last shutdown, loads
+    /// the settings, then starts the scheduler on `config.runtime`. The scheduler starts the
+    /// queued downloads outside the queues (Q15) and fills the Main queue (Q6, Q7).
     pub fn open(config: EngineConfig) -> Result<Engine, EngineError> {
         let dirs = DataDirs::new(config.data_dir);
         dirs.ensure()?;
@@ -103,14 +118,29 @@ impl Engine {
                 ..Settings::default()
             };
         }
+        let store = Arc::new(store);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let transfers = Shared::new(
+            Arc::clone(&store),
+            events.clone(),
+            config.transfer,
+            &settings,
+        )?;
+        let scheduler = Scheduler::spawn(
+            &config.runtime,
+            Arc::clone(&transfers),
+            Arc::clone(&store),
+            events.clone(),
+        );
         Ok(Engine {
             inner: Arc::new(Inner {
-                store: Arc::new(store),
+                store,
                 dirs,
                 settings: RwLock::new(settings),
                 settings_writer: AsyncMutex::new(()),
                 events,
+                transfers,
+                scheduler,
             }),
         })
     }
@@ -189,6 +219,7 @@ impl Engine {
         .await?;
         info!(id = %download.id, source = %download.source, %host, "download added");
         self.emit(EngineEvent::Upserted(Arc::new(download.clone())));
+        self.inner.scheduler.added(&download);
         Ok(download)
     }
 
@@ -223,33 +254,43 @@ impl Engine {
             .ok_or(EngineError::NotFound(id))
     }
 
-    /// Deletes the row and its segments. The partial file of an unfinished download is always
-    /// deleted (it cannot be resumed without the row); a completed file only when
-    /// `delete_file` is true.
-    pub async fn remove(&self, id: DownloadId, delete_file: bool) -> Result<(), EngineError> {
-        let store = Arc::clone(&self.inner.store);
-        blocking(move || {
-            let download = store.get_download(id.0)?.ok_or(EngineError::NotFound(id))?;
-            if download.status == DownloadStatus::Completed {
-                if delete_file {
-                    remove_file_if_present(&download.target_path())?;
-                }
-            } else {
-                remove_file_if_present(&download.part_path())?;
-            }
-            if store.delete_download(id.0)? {
-                Ok(())
-            } else {
-                Err(EngineError::NotFound(id))
-            }
-        })
-        .await?;
-        info!(%id, delete_file, "download removed");
-        self.emit(EngineEvent::Removed(id));
-        Ok(())
+    /// Runs a queued, paused or failed download at once, whatever the queue's limit (B13); a
+    /// download in the Main queue keeps its place (D5). An active one comes back unchanged; a
+    /// completed one is a `WrongStatus`.
+    pub async fn start(&self, id: DownloadId) -> Result<Download, EngineError> {
+        self.inner.scheduler.start(id).await
     }
 
-    /// Applies, validates and saves a settings patch.
+    /// Pauses a queued or active download. For an active one it returns once the transfer has
+    /// stopped and saved its progress, so `received_bytes` is where a resume starts. A paused
+    /// one comes back unchanged; a completed or failed one is a `WrongStatus`.
+    pub async fn pause(&self, id: DownloadId) -> Result<Download, EngineError> {
+        self.inner.scheduler.pause(id).await
+    }
+
+    /// Stops a running transfer first, then deletes the row and its segments. The partial file
+    /// of an unfinished download is always deleted (it cannot be resumed without the row); a
+    /// completed file only when `delete_file` is true and no other download points at it (R5).
+    pub async fn remove(&self, id: DownloadId, delete_file: bool) -> Result<(), EngineError> {
+        self.inner.scheduler.remove(id, delete_file).await
+    }
+
+    /// Stops every transfer, each after a last checkpoint, and returns the active downloads to
+    /// `queued`, so the next open continues them (D1). Idempotent. Afterwards `start` and
+    /// `pause` fail with `Stopped`; the rest keeps working on the store, and downloads added
+    /// now start at the next open.
+    pub async fn shutdown(&self) {
+        self.inner.scheduler.shutdown().await;
+    }
+
+    /// Whether Sluice is asking Windows not to sleep, which it does while a transfer runs
+    /// (B14).
+    pub fn keeping_awake(&self) -> bool {
+        self.inner.scheduler.keeping_awake()
+    }
+
+    /// Applies, validates and saves a settings patch. The speed limit and the connection
+    /// limits reach running transfers at once.
     pub async fn update_settings(&self, patch: SettingsPatch) -> Result<Settings, EngineError> {
         let _writer = self.inner.settings_writer.lock().await;
         let next = self.settings().apply(&patch);
@@ -262,6 +303,7 @@ impl Engine {
             .settings
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = next.clone();
+        self.inner.transfers.apply(&next);
         info!("settings saved");
         self.emit(EngineEvent::SettingsChanged(Arc::new(next.clone())));
         Ok(next)
@@ -270,14 +312,6 @@ impl Engine {
     fn emit(&self, event: EngineEvent) {
         // No subscriber (no window, no host) is normal.
         let _ = self.inner.events.send(event);
-    }
-}
-
-fn remove_file_if_present(path: &Path) -> Result<(), EngineError> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
     }
 }
 

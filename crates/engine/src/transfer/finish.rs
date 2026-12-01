@@ -12,18 +12,17 @@ use tracing::warn;
 use super::Shared;
 use super::failure::{self, Stop};
 use crate::error::EngineError;
-use crate::filename::unique_name;
+use crate::filename::{store_free_name, unique_name};
 use crate::model::Download;
 use crate::platform::{self, Scan};
 use crate::{blocking, now_ms};
 
-/// The part file's SHA-256 against `expected_sha256`, when one is given. A mismatch keeps the
-/// part file.
-pub(super) async fn verify(download: &Download) -> Result<(), Stop> {
+/// The SHA-256 of `path`, the download's part file or its finished file, against
+/// `expected_sha256`, when one is given. A mismatch keeps the file.
+pub(super) async fn verify(download: &Download, path: PathBuf) -> Result<(), Stop> {
     let Some(expected) = download.expected_sha256.clone() else {
         return Ok(());
     };
-    let path = download.part_path();
     let dir = PathBuf::from(&download.save_dir);
     let actual =
         blocking(move || sha256(&path).map_err(|error| failure::disk(&dir, &error))).await?;
@@ -55,11 +54,13 @@ pub(super) async fn put_in_place(shared: &Shared, download: Download) -> Result<
             match platform::rename_no_replace(&part, &download.target_path()) {
                 Ok(()) => return Ok(download),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    let name = unique_name(&dir, &download.file_name, |candidate| {
-                        store.target_taken_by_other(id, &save_dir, candidate)
-                    })?
+                    let taken =
+                        |candidate: &str| store.target_taken_by_other(id, &save_dir, candidate);
+                    download = store_free_name(
+                        || unique_name(&dir, &download.file_name, taken),
+                        |name| store.set_file_name(id, name),
+                    )?
                     .ok_or_else(|| EngineError::TargetInUse(download.target_path()))?;
-                    download = store.set_file_name(id, &name)?;
                 }
                 Err(error) => return Err(failure::disk(&dir, &error)),
             }
@@ -70,18 +71,22 @@ pub(super) async fn put_in_place(shared: &Shared, download: Download) -> Result<
 
 /// Hands the file to Windows' attachment services, which mark it as downloaded and let the
 /// antivirus scan it (B10). When they cannot run, the mark is written directly. A file they
-/// block or remove fails the download with `blocked`.
+/// block or remove fails the download with `blocked`, whatever the calls reported.
 pub(super) async fn mark(
     target: PathBuf,
     source: String,
     referrer: Option<String>,
 ) -> Result<(), Stop> {
     let marked = blocking(move || {
-        let saved = Err::<Scan, _>(io::Error::other("EXPERIMENT")).or_else(|error| {
+        let saved =
+            platform::attachment_save(&target, &source, referrer.as_deref()).or_else(|error| {
                 warn!(%error, "attachment services unavailable; writing the mark directly");
                 platform::write_zone_identifier(&target, &source, referrer.as_deref())
-                    .map(|()| Scan::Clean)
             });
+        let saved = match saved {
+            Ok(Scan::Clean) | Err(_) if !target.exists() => Ok(Scan::Blocked),
+            saved => saved,
+        };
         Ok::<_, Stop>(saved)
     })
     .await?;
@@ -102,4 +107,24 @@ pub(super) async fn complete(shared: &Shared, download: &Download) -> Result<Dow
     let done = blocking(move || store.complete(id, &name, now_ms())).await?;
     shared.emit(&done);
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sluice_protocol::ErrorCode;
+
+    /// R8-2: a file the antivirus removed before or during the scan fails as `blocked`, and
+    /// nothing puts an empty file in its place.
+    #[tokio::test]
+    async fn a_file_gone_before_its_mark_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone.txt");
+        let marked = mark(gone.clone(), "https://example.org/gone.txt".into(), None).await;
+        assert!(
+            matches!(&marked, Err(Stop::Fail(error)) if error.code == ErrorCode::Blocked),
+            "{marked:?}"
+        );
+        assert!(!gone.exists(), "an empty file took its place");
+    }
 }

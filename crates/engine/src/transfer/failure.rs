@@ -24,6 +24,10 @@ pub(crate) enum Stop {
     /// A download without ranges lost its connection: start again from byte 0 after this
     /// wait. The failure has been counted.
     Lost(Duration),
+    /// The address a redirect gave refused a later piece, as an expired signed address does
+    /// (P1): resume from the added address, which redirects afresh. The failure has been
+    /// counted.
+    Refresh,
 }
 
 impl From<EngineError> for Stop {
@@ -287,5 +291,27 @@ mod tests {
             Failure::status(503, None, true).last(10).message,
             "The server answered 503 Service Unavailable"
         );
+    }
+
+    /// CS-05: a write that finds the disk full is `disk_full` naming the drive; any other
+    /// write error is `io`.
+    #[test]
+    fn a_full_disk_is_disk_full_and_other_write_errors_are_io() {
+        let dir = Path::new(r"D:\Downloads");
+        let body = |kind: io::ErrorKind| match disk(dir, &io::Error::from(kind)) {
+            Stop::Fail(body) => body,
+            other => panic!("a disk error fails the download: {other:?}"),
+        };
+        let full = body(io::ErrorKind::StorageFull);
+        assert_eq!(full.code, ErrorCode::DiskFull);
+        assert_eq!(full.message, r"Not enough free space on D:\");
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::Other] {
+            let other = body(kind);
+            assert_eq!(other.code, ErrorCode::Io, "{kind:?}");
+            assert_eq!(
+                other.message,
+                "The download could not be written to the disk"
+            );
+        }
     }
 }

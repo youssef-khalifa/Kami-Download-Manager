@@ -1,4 +1,5 @@
-//! Sluice download engine: domain model, storage and (in later flows) the transfer machinery.
+//! Sluice download engine: domain model, storage, the transfers and the scheduler that runs
+//! them.
 //!
 //! This crate never depends on Tauri or Leptos (ADR 0001), so the shell can change without
 //! touching download logic. It never reads environment variables either: binaries pass an
@@ -14,6 +15,7 @@ pub mod model;
 pub mod paths;
 #[allow(unsafe_code)]
 pub mod platform;
+mod scheduler;
 pub mod store;
 pub mod transfer;
 
@@ -21,6 +23,7 @@ pub use engine::{Engine, EngineConfig, EngineEvent, ListQuery, Page};
 pub use error::EngineError;
 pub use model::{Download, DownloadId, FirstAnswer, NewDownload, SegmentRow};
 pub use paths::DataDirs;
+pub use transfer::TransferConfig;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

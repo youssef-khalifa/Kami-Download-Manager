@@ -1,11 +1,19 @@
 // Plays the browser for a live check: starts sluice-host.exe the way Chrome does (origin as
 // the first argument), then speaks native messaging (4-byte little-endian length + JSON).
-// Usage: node browser-sim.mjs <host.exe> <app.exe>   (SLUICE_PIPE / SLUICE_DATA_DIR inherited)
-// Normally run by run.ps1, which sets a throwaway data folder and pipe name first.
+// Every offer points at the local file server (file-server.mjs), so accepted offers really
+// download, and --quit comes while the first download is still running.
+// Usage: node browser-sim.mjs <host.exe> <app.exe> <manifest.json>
+// (SLUICE_PIPE, SLUICE_DATA_DIR and SLUICE_DOWNLOAD_DIR are inherited.) Normally run by
+// run.ps1, which sets a throwaway data folder, download folder and pipe name first.
 
 import { spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 
-const [hostExe, appExe] = process.argv.slice(2);
+const [hostExe, appExe, manifestPath] = process.argv.slice(2);
+const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+const served = (name) => manifest.files.find((file) => file.saved_as === name);
+const liveCheck = served("live-check.zip");
+const spoofed = served("invoice_fdp.exe");
 const origin = "chrome-extension://bncghnghjmcmgojnpjkobbakmgkebakb/";
 const host = spawn(hostExe, [origin, "--parent-window=0"], { stdio: ["pipe", "pipe", "inherit"] });
 
@@ -65,7 +73,7 @@ try {
     v: 1,
     id: 3,
     type: "offer",
-    body: { url: "https://example.org/files/live-check.zip", referrer: "https://example.org/downloads", source: "context_menu" },
+    body: { url: liveCheck.url, referrer: liveCheck.referrer, source: "context_menu" },
   });
   const first = await next(30_000);
   const second = first.type === "app_state" ? await next(30_000) : first;
@@ -84,12 +92,12 @@ try {
     `app ${live.body?.app_version}`,
   );
 
-  send({ v: 1, id: 5, type: "offer", body: { url: "ftp://example.org/x.zip", source: "context_menu" } });
+  send({ v: 1, id: 5, type: "offer", body: { url: "ftp://127.0.0.1/x.zip", source: "context_menu" } });
   const refused = await next();
   check("a bad address is refused with unsupported_scheme", refused.re === 5 && refused.type === "error" && refused.body?.code === "unsupported_scheme");
 
   // A page link that hides U+202E (right-to-left override) in the file name (audit V1).
-  send({ v: 1, id: 6, type: "offer", body: { url: "https://example.org/files/invoice%E2%80%AEfdp.exe", source: "context_menu" } });
+  send({ v: 1, id: 6, type: "offer", body: { url: spoofed.url, source: "context_menu" } });
   const spoof = await next();
   check(
     "a link hiding a right-to-left override is accepted (its name is checked in the window)",
@@ -97,10 +105,14 @@ try {
     `download_id ${spoof.body?.download_id}`,
   );
 
+  // SD-03: the quit saves the running download and closes within 5 s (shutdown waits 3 s at most).
+  const quitSent = Date.now();
   const quit = spawnSync(appExe, ["--quit"], { timeout: 20_000 });
   check("a second launch with --quit exits cleanly", quit.status === 0, `exit ${quit.status}`);
   const closed = await next(30_000);
+  const quitMs = Date.now() - quitSent;
   check("the host reports the app closed", closed.type === "app_state" && closed.body?.app_running === false);
+  check("the app closed within 5 s of --quit, with a download running", quitMs < 5_000, `${quitMs} ms`);
 } catch (error) {
   check("exchange completed", false, String(error));
 } finally {

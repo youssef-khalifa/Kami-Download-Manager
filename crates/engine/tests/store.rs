@@ -315,6 +315,20 @@ fn the_queue_hands_out_downloads_in_order() {
 }
 
 #[test]
+fn a_queue_says_how_many_of_its_downloads_may_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sluice.db");
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.queue_max_active(MAIN_QUEUE_ID).unwrap(), 3);
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE queues SET max_active = 5 WHERE id = 1", [])
+        .unwrap();
+    assert_eq!(store.queue_max_active(MAIN_QUEUE_ID).unwrap(), 5);
+    assert!(store.queue_max_active(42).is_err(), "no such queue");
+}
+
+#[test]
 fn downloads_outside_the_queues_wait_in_id_order() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("sluice.db")).unwrap();
@@ -361,7 +375,7 @@ fn the_first_answer_and_checkpoints_store_the_map_and_its_sum() {
 
     // A split: segment 0 keeps [0, 512), segment 1 takes [512, 1024).
     let split = [seg(0, 0, Some(512), 300), seg(1, 512, Some(1024), 100)];
-    let after = store.checkpoint(id, &split, 2).unwrap();
+    let after = store.checkpoint(id, &split, 2, None).unwrap();
     assert_eq!((after.received_bytes, after.attempts), (400, 2));
     assert_eq!(store.segments(id).unwrap(), split.to_vec());
 
@@ -377,16 +391,58 @@ fn the_first_answer_and_checkpoints_store_the_map_and_its_sum() {
     assert_eq!((unknown.total_bytes, unknown.resumable), (None, false));
     assert_eq!(
         store
-            .checkpoint(open, &[seg(0, 0, None, 5000)], 0)
+            .checkpoint(open, &[seg(0, 0, None, 5000)], 0, None)
             .unwrap()
             .received_bytes,
         5000
     );
     assert!(
         store
-            .checkpoint(open, &[seg(0, 0, Some(10), 0), seg(1, 10, None, 0)], 0)
+            .checkpoint(
+                open,
+                &[seg(0, 0, Some(10), 0), seg(1, 10, None, 0)],
+                0,
+                None
+            )
             .is_err()
     );
+}
+
+/// Step 8, third review N7: the last checkpoint of a download of unknown size stores the size
+/// learnt at the end of the body, with its segment closed there, before the file is renamed.
+/// A closed segment without that size is refused, and so is a size other than the stored one.
+#[test]
+fn the_last_checkpoint_of_an_unknown_size_stores_the_size_with_the_closed_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("sluice.db")).unwrap();
+    let id = store
+        .insert_download(&row("stream.bin", StartMode::Now))
+        .unwrap()
+        .id
+        .0;
+    store
+        .record_first_answer(id, &answer(None), &[seg(0, 0, None, 0)])
+        .unwrap();
+    store
+        .checkpoint(id, &[seg(0, 0, None, 5000)], 0, None)
+        .unwrap();
+    let closed = [seg(0, 0, Some(5000), 5000)];
+    assert!(
+        store.checkpoint(id, &closed, 0, None).is_err(),
+        "a closed segment needs the size"
+    );
+    let ended = store.checkpoint(id, &closed, 0, Some(5000)).unwrap();
+    assert_eq!(
+        (ended.total_bytes, ended.received_bytes),
+        (Some(5000), 5000)
+    );
+    assert_eq!(store.segments(id).unwrap(), closed);
+    let other = [seg(0, 0, Some(4000), 4000)];
+    assert!(
+        store.checkpoint(id, &other, 0, Some(4000)).is_err(),
+        "another size is refused"
+    );
+    assert_eq!(store.segments(id).unwrap(), closed);
 }
 
 #[test]
@@ -395,7 +451,7 @@ fn a_bad_segment_map_is_refused_before_anything_is_written() {
     let store = Store::open(&dir.path().join("sluice.db")).unwrap();
     let id = started(&store, "a.zip", StartMode::Now);
     let good = vec![seg(0, 0, Some(1024), 10)];
-    store.checkpoint(id, &good, 0).unwrap();
+    store.checkpoint(id, &good, 0, None).unwrap();
     let bad_maps = [
         vec![seg(0, 0, Some(600), 0), seg(1, 500, Some(1024), 0)], // overlap
         vec![seg(0, 0, Some(512), 0), seg(1, 600, Some(1024), 0)], // gap
@@ -406,7 +462,7 @@ fn a_bad_segment_map_is_refused_before_anything_is_written() {
         vec![],                                                    // nothing at all
     ];
     for bad in bad_maps {
-        assert!(store.checkpoint(id, &bad, 0).is_err(), "{bad:?}");
+        assert!(store.checkpoint(id, &bad, 0, None).is_err(), "{bad:?}");
         assert_eq!(store.segments(id).unwrap(), good);
         assert_eq!(store.get_download(id).unwrap().unwrap().received_bytes, 10);
     }
@@ -419,7 +475,7 @@ fn a_failed_checkpoint_changes_nothing() {
     let store = Store::open(&path).unwrap();
     let id = started(&store, "a.zip", StartMode::Now);
     store
-        .checkpoint(id, &[seg(0, 0, Some(1024), 10)], 0)
+        .checkpoint(id, &[seg(0, 0, Some(1024), 10)], 0, None)
         .unwrap();
     // The segment rows are written first; make the statement after them fail.
     Connection::open(&path)
@@ -430,7 +486,7 @@ fn a_failed_checkpoint_changes_nothing() {
         )
         .unwrap();
     let error = store
-        .checkpoint(id, &[seg(0, 0, Some(1024), 777)], 0)
+        .checkpoint(id, &[seg(0, 0, Some(1024), 777)], 0, None)
         .unwrap_err();
     assert!(matches!(error, EngineError::Database(_)), "{error:?}");
     assert_eq!(store.segments(id).unwrap(), vec![seg(0, 0, Some(1024), 10)]);
@@ -461,7 +517,7 @@ fn status_changes_are_guarded() {
         .record_first_answer(id, &answer(Some(1024)), &[seg(0, 0, Some(1024), 0)])
         .unwrap();
     store
-        .checkpoint(id, &[seg(0, 0, Some(1024), 0)], 7)
+        .checkpoint(id, &[seg(0, 0, Some(1024), 0)], 7, None)
         .unwrap();
 
     assert!(
@@ -509,7 +565,7 @@ fn completing_leaves_the_queue_and_drops_the_segments() {
     let store = Store::open(&dir.path().join("sluice.db")).unwrap();
     let id = started(&store, "a.zip", StartMode::Queue);
     store
-        .checkpoint(id, &[seg(0, 0, Some(1024), 1024)], 0)
+        .checkpoint(id, &[seg(0, 0, Some(1024), 1024)], 0, None)
         .unwrap();
     let done = store.complete(id, "a (1).zip", 5000).unwrap();
     assert_eq!(done.status, DownloadStatus::Completed);
@@ -539,7 +595,9 @@ fn completing_leaves_the_queue_and_drops_the_segments() {
     store
         .record_first_answer(open, &answer(None), &[seg(0, 0, None, 0)])
         .unwrap();
-    store.checkpoint(open, &[seg(0, 0, None, 4321)], 0).unwrap();
+    store
+        .checkpoint(open, &[seg(0, 0, None, 4321)], 0, None)
+        .unwrap();
     assert_eq!(
         store
             .complete(open, "stream.bin", 6000)
@@ -563,7 +621,7 @@ fn a_reset_starts_again_from_byte_0() {
     let store = Store::open(&dir.path().join("sluice.db")).unwrap();
     let id = started(&store, "a.zip", StartMode::Now);
     store
-        .checkpoint(id, &[seg(0, 0, Some(1024), 500)], 3)
+        .checkpoint(id, &[seg(0, 0, Some(1024), 500)], 3, None)
         .unwrap();
     let reset = store.reset_progress(id).unwrap();
     assert_eq!(
@@ -615,7 +673,7 @@ fn names_taken_by_other_rows() {
     );
 
     store
-        .checkpoint(b, &[seg(0, 0, Some(1024), 1024)], 0)
+        .checkpoint(b, &[seg(0, 0, Some(1024), 1024)], 0, None)
         .unwrap();
     store.complete(b, "b.zip", 1).unwrap();
     assert!(

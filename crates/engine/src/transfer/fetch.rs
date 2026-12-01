@@ -57,7 +57,7 @@ impl Requester {
     pub(crate) async fn fetch(
         &self,
         start: &Url,
-        asked: Asked,
+        asked: Asked<'_>,
         ranged: bool,
         validator: Option<&str>,
         permit: &mut Option<HostPermit>,
@@ -116,9 +116,8 @@ impl Requester {
                 Verdict::Retry { after, slow_down } => {
                     return Err(Attempt::Retry(Failure::status(status, after, slow_down)));
                 }
-                Verdict::Fatal(status) => {
-                    return Err(Stop::Fail(failure::status_error(status)).into());
-                }
+                // A final status goes back too: the caller knows whether a fresh redirect
+                // could help (P1).
                 verdict => {
                     return Ok(Fetched {
                         response,
@@ -133,7 +132,7 @@ impl Requester {
     fn request(
         &self,
         url: &Url,
-        asked: Asked,
+        asked: Asked<'_>,
         ranged: bool,
         validator: Option<&str>,
     ) -> reqwest::RequestBuilder {
@@ -188,5 +187,8 @@ fn answer(response: &reqwest::Response) -> Answer<'_> {
         content_length: response.content_length(),
         location: text(header::LOCATION),
         retry_after: text(header::RETRY_AFTER),
+        etag: text(header::ETAG),
+        last_modified: text(header::LAST_MODIFIED),
+        content_type: text(header::CONTENT_TYPE),
     }
 }

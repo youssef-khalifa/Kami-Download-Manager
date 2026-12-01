@@ -1,0 +1,137 @@
+Data folder: %USERPROFILE%\AppData\Local\Temp\sluice-live-47f1f9e0
+Download folder: %USERPROFILE%\AppData\Local\Temp\sluice-live-47f1f9e0\downloads
+Your Downloads folder, which must stay untouched: %USERPROFILE%\Downloads
+Pipe: \\.\pipe\sluice-live-47f1f9e0
+
+== File server
+Serving 4 files on http://127.0.0.1:12912, 16 MiB/s in total
+
+== Browser path (release)
+-> {"v":1,"id":1,"type":"hello","body":{"extension_version":"0.1.0","browser":"chrome"}}
+<- {"v":1,"re":1,"type":"welcome","body":{"app_running":false}}
+PASS hello answered by the host while the app is closed
+-> {"v":1,"id":2,"type":"ping"}
+<- {"v":1,"re":2,"type":"pong"}
+PASS ping answered
+-> {"v":1,"id":3,"type":"offer","body":{"url":"http://127.0.0.1:12912/files/live-check.zip","referrer":"http://127.0.0.1:12912/downloads","source":"context_menu"}}
+<- {"v":1,"type":"app_state","body":{"app_running":true}}
+<- {"v":1,"re":3,"type":"offer_result","body":{"decision":"accepted","download_id":1}}
+PASS the host started the app and announced it
+PASS the app accepted the offer (download_id 1)
+-> {"v":1,"id":4,"type":"hello","body":{"extension_version":"0.1.0","browser":"chrome","user_agent":"LiveCheck/1.0"}}
+<- {"v":1,"re":4,"type":"welcome","body":{"app_running":true,"app_version":"0.1.0","capture":{"enabled":true,"extensions":["7z","bz2","cab","gz","iso","lz","lzma","rar","tar","tgz","xz","zip","zst","apk","appx","appxbundle","deb","dmg","exe","msi","msix","msixbundle","pkg","rpm","aac","avi","flac","flv","m4a","m4v","mkv","mov","mp3","mp4","mpeg","mpg","ogg","opus","wav","webm","wma","wmv","epub","pdf","bin","img"],"min_bytes":0,"private_windows":false,"start_app":true}}}
+PASS hello now answered by the running app (app 0.1.0)
+-> {"v":1,"id":5,"type":"offer","body":{"url":"ftp://127.0.0.1/x.zip","source":"context_menu"}}
+<- {"v":1,"re":5,"type":"error","body":{"code":"unsupported_scheme","field":"url","message":"Only http and https addresses can be downloaded"}}
+PASS a bad address is refused with unsupported_scheme
+-> {"v":1,"id":6,"type":"offer","body":{"url":"http://127.0.0.1:12912/files/invoice%E2%80%AEfdp.exe","source":"context_menu"}}
+<- {"v":1,"re":6,"type":"offer_result","body":{"decision":"accepted","download_id":2}}
+PASS a link hiding a right-to-left override is accepted (its name is checked in the window) (download_id 2)
+PASS a second launch with --quit exits cleanly (exit 0)
+<- {"v":1,"type":"app_state","body":{"app_running":false}}
+PASS the host reports the app closed
+PASS the app closed within 5 s of --quit, with a download running (75 ms)
+PASS the host exits when the browser closes stdin (exit 0)
+11/11 checks passed
+
+== Window (release)
+page: Sluice http://tauri.localhost/
+PASS Leptos rendered the interface
+PASS the window title is Sluice (Sluice)
+PASS the list shows live-check.zip, offered earlier by the browser
+PASS the list shows invoice_fdp.exe, offered earlier by the browser
+PASS no right-to-left override reaches the page
+PASS the status line reports the app version
+PASS adding through the form lists the new download
+PASS a bad address shows the engine's error next to the field
+PASS the field is marked aria-invalid (aria-invalid=true)
+PASS list_downloads answers through the IPC and holds the form's download (3 rows)
+PASS pause_download pauses it (paused)
+PASS the window shows it paused (paused)
+PASS start_download starts it again (active)
+PASS the window shows it running again (active)
+PASS start_download of an unknown id is refused with not_found ({"code":"not_found","field":"id","message":"download 2147483647 not found"})
+PASS update_settings saves a change that get_settings reads back (asked 4, read 4)
+PASS add_download stores a paused download (paused)
+PASS the window lists remove-check.zip
+PASS remove_download removes it
+PASS the window no longer lists remove-check.zip
+PASS the window shows live-check.zip as complete (active → completed)
+PASS the window shows invoice_fdp.exe as complete (completed)
+PASS the window shows ui-check.zip as complete (active → completed)
+PASS the window showed ui-check.zip downloading before it was complete (active → completed)
+PASS no script errors or CSP violations in the page
+PASS the window was captured (D:\projects\idm\.claude\evidence\transfer-engine\window.png)
+26/26 checks passed
+PASS a second launch with --add hands the address over and exits (exit 0) (exit 0)
+PASS the app downloaded cli-check.zip from --add with no start from anyone
+PASS a second launch with --quit closed the app (both exit 0) (--quit exited 0, the app exited 0)
+
+== Files
+Windows puts http://127.0.0.1:12912 in zone 3 (3 is Internet)
+PASS live-check.zip has the served size and SHA-256 (67108864 bytes)
+PASS live-check.zip carries the Mark of the Web with ZoneId=3 and its addresses
+PASS invoice_fdp.exe has the served size and SHA-256 (262144 bytes)
+PASS invoice_fdp.exe carries the Mark of the Web with ZoneId=3 and its addresses
+PASS ui-check.zip has the served size and SHA-256 (67108864 bytes)
+PASS ui-check.zip carries the Mark of the Web with ZoneId=3 and its addresses
+PASS cli-check.zip has the served size and SHA-256 (4194304 bytes)
+PASS cli-check.zip carries the Mark of the Web with ZoneId=3 and its addresses
+PASS the download folder holds those files and nothing else (no .sluice-part left)
+PASS your Downloads folder got none of the check's files (%USERPROFILE%\Downloads)
+PASS the file server reported what it served
+INFO the file server answered 40 requests: 39 for a range (35 with If-Range), 3 cut short by a stop or the quit
+PASS the quit cut a running transfer short (3 cut short)
+PASS live-check.zip was opened once: the next start resumed it with If-Range (1 opening(s), 35 ranged requests with If-Range)
+PASS no If-Range named a stale copy (0 stale)
+
+== Logs
+--- app.2026-12-01.log
+2026-12-01T21:50:15.489793Z  INFO sluice_engine::store::migrate: database migrated version=1
+2026-12-01T21:50:15.491419Z  INFO sluice_engine::store::migrate: database migrated version=2
+2026-12-01T21:50:15.506778Z  INFO sluice: Sluice started version="0.1.0" data_dir=%USERPROFILE%\AppData\Local\Temp\sluice-live-47f1f9e0
+2026-12-01T21:50:15.509686Z  INFO sluice::pipe: browser pipe open pipe=\\.\pipe\sluice-live-47f1f9e0
+2026-12-01T21:50:15.548041Z  INFO sluice::pipe: browser host connected family=chromium origin=chrome-extension://bncghnghjmcmgojnpjkobbakmgkebakb/ host_version=0.1.0
+2026-12-01T21:50:15.554068Z  INFO sluice_engine::engine: download added id=1 source=browser host=127.0.0.1
+2026-12-01T21:50:15.555650Z  INFO sluice_engine::transfer::session: transfer started id=1 host=127.0.0.1
+2026-12-01T21:50:15.555663Z  INFO sluice::pipe: extension said hello browser=chrome extension_version=0.1.0
+2026-12-01T21:50:15.558513Z  INFO sluice_engine::engine: download added id=2 source=browser host=127.0.0.1
+2026-12-01T21:50:15.558724Z  INFO sluice_engine::transfer::session: transfer started id=2 host=127.0.0.1
+2026-12-01T21:50:15.580083Z  INFO sluice::cli: asked to quit from the command line
+2026-12-01T21:50:15.580601Z  INFO sluice_engine::scheduler: stopping the transfers transfers=2
+2026-12-01T21:50:15.605516Z  INFO sluice_engine::transfer::session: transfer stopped id=2 received=0
+2026-12-01T21:50:15.608228Z  INFO sluice_engine::transfer::session: transfer stopped id=1 received=983040
+2026-12-01T21:50:15.609399Z  INFO sluice_engine::scheduler: every transfer has stopped
+2026-12-01T21:50:15.621225Z  INFO sluice: Sluice stopped code=0
+2026-12-01T21:50:15.700352Z  INFO sluice: Sluice started version="0.1.0" data_dir=%USERPROFILE%\AppData\Local\Temp\sluice-live-47f1f9e0
+2026-12-01T21:50:15.701504Z  INFO sluice_engine::transfer::session: transfer started id=1 host=127.0.0.1
+2026-12-01T21:50:15.701523Z  INFO sluice::pipe: browser pipe open pipe=\\.\pipe\sluice-live-47f1f9e0
+2026-12-01T21:50:15.702375Z  INFO sluice_engine::transfer::session: transfer started id=2 host=127.0.0.1
+2026-12-01T21:50:15.850485Z  INFO sluice_engine::transfer::session: download completed id=2 bytes=262144
+2026-12-01T21:50:17.420982Z  INFO sluice_engine::engine: download added id=3 source=manual host=127.0.0.1
+2026-12-01T21:50:17.421935Z  INFO sluice_engine::transfer::session: transfer started id=3 host=127.0.0.1
+2026-12-01T21:50:17.961299Z  INFO sluice_engine::transfer::session: transfer stopped id=3 received=1441792
+2026-12-01T21:50:17.970318Z  INFO sluice_engine::transfer::session: transfer started id=3 host=127.0.0.1
+2026-12-01T21:50:17.989930Z  INFO sluice_engine::engine: settings saved
+2026-12-01T21:50:17.995613Z  INFO sluice_engine::engine: settings saved
+2026-12-01T21:50:17.999775Z  INFO sluice_engine::engine: download added id=4 source=manual host=127.0.0.1
+2026-12-01T21:50:18.007212Z  INFO sluice_engine::scheduler: download removed id=4 delete_file=true
+2026-12-01T21:50:23.666761Z  INFO sluice_engine::transfer::session: download completed id=3 bytes=67108864
+2026-12-01T21:50:23.721636Z  INFO sluice_engine::transfer::session: download completed id=1 bytes=67108864
+2026-12-01T21:50:23.962214Z  INFO sluice_engine::engine: download added id=4 source=command_line host=127.0.0.1
+2026-12-01T21:50:23.962688Z  INFO sluice_engine::transfer::session: transfer started id=4 host=127.0.0.1
+2026-12-01T21:50:24.205497Z  INFO sluice_engine::transfer::session: download completed id=4 bytes=4194304
+2026-12-01T21:50:25.221190Z  INFO sluice::cli: asked to quit from the command line
+2026-12-01T21:50:25.221361Z  INFO sluice_engine::scheduler: stopping the transfers transfers=0
+2026-12-01T21:50:25.221507Z  INFO sluice_engine::scheduler: every transfer has stopped
+2026-12-01T21:50:25.231012Z  INFO sluice: Sluice stopped code=0
+--- host.2026-12-01.log
+2026-12-01T21:50:14.827973Z  INFO sluice_host: host started family=chromium
+2026-12-01T21:50:15.109785Z  INFO sluice_host::relay: started the app for an offer
+2026-12-01T21:50:15.534755Z  INFO sluice_host::relay: connected to the app
+2026-12-01T21:50:15.633793Z  INFO sluice_host::relay: the app closed the pipe
+2026-12-01T21:50:15.635371Z  INFO sluice_host: browser closed the connection
+PASS the logs hold no address or file name
+
+All live checks passed.
+

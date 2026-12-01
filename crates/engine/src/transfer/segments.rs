@@ -63,6 +63,8 @@ pub struct SegmentMap {
     /// In `idx` order.
     segments: Vec<Segment>,
     next_idx: u32,
+    /// A claim has cut a segment in two since [`take_split`](Self::take_split) last looked.
+    split: bool,
 }
 
 impl SegmentMap {
@@ -85,6 +87,7 @@ impl SegmentMap {
             resumable,
             segments,
             next_idx: 1,
+            split: false,
         }
     }
 
@@ -118,7 +121,13 @@ impl SegmentMap {
             resumable,
             segments,
             next_idx,
+            split: false,
         })
+    }
+
+    /// Whether a claim has cut a segment in two since the last call (B10 checkpoints then).
+    pub fn take_split(&mut self) -> bool {
+        std::mem::take(&mut self.split)
     }
 
     pub fn total(&self) -> Option<u64> {
@@ -142,6 +151,26 @@ impl SegmentMap {
     /// True once the size is known and every byte of it has arrived.
     pub fn is_complete(&self) -> bool {
         self.total.is_some() && self.segments.iter().all(Segment::is_done)
+    }
+
+    /// The body of a download of unknown size has ended: its size is what arrived, and its
+    /// open segment closes there (N7). An empty body leaves no segment, as for a known size
+    /// of 0. A map whose size is known stays as it is.
+    pub fn close_open_ended(&mut self) {
+        if self.total.is_some() {
+            return;
+        }
+        let received = self.received();
+        self.total = Some(received);
+        if received == 0 {
+            self.segments.clear();
+            return;
+        }
+        for segment in &mut self.segments {
+            if segment.end.is_none() {
+                segment.end = Some(segment.start + segment.received);
+            }
+        }
     }
 
     /// Segments a connection is filling.
@@ -208,6 +237,7 @@ impl SegmentMap {
         let idx = self.next_idx;
         self.next_idx = idx.checked_add(1)?;
         let cut = from + (end - from) / 2;
+        self.split = true;
         self.segments[index].end = Some(cut);
         self.segments.push(Segment {
             idx,
@@ -271,21 +301,6 @@ impl SegmentMap {
         }
     }
 
-    /// Ends a download of unknown size whose body has ended: the open segment ends at what
-    /// arrived, and that becomes the size. An empty body leaves no segment.
-    pub fn close_open_ended(&mut self) {
-        for segment in &mut self.segments {
-            if segment.end.is_none() {
-                segment.end = Some(segment.position());
-            }
-        }
-        self.segments
-            .retain(|segment| segment.end != Some(segment.start));
-        if self.total.is_none() {
-            self.total = Some(self.received());
-        }
-    }
-
     fn segment_mut(&mut self, idx: u32) -> Option<&mut Segment> {
         self.segments.iter_mut().find(|segment| segment.idx == idx)
     }
@@ -321,11 +336,43 @@ mod tests {
         );
         assert_eq!(map.claim(MIB), None, "nothing to split without a size");
         map.advance(0, 5000).unwrap();
-        assert!(!map.is_complete());
+        assert!(!map.is_complete(), "only the end of the body completes it");
+        // The open row every checkpoint stores until the body ends (N7).
+        assert_eq!(map.to_rows(), vec![row(0, 0, None, 5000)]);
+    }
+
+    /// N7: when the body of a download of unknown size ends, its size is what arrived and its
+    /// segment closes there. An empty body leaves no segment; a known size is left alone.
+    #[test]
+    fn the_end_of_a_body_of_unknown_size_closes_its_segment() {
+        let mut map = SegmentMap::new(None, false);
+        map.advance(0, 5000).unwrap();
         map.close_open_ended();
-        assert!(map.is_complete());
         assert_eq!(map.total(), Some(5000));
+        assert!(map.is_complete());
         assert_eq!(map.to_rows(), vec![row(0, 0, Some(5000), 5000)]);
+
+        let mut empty = SegmentMap::new(None, false);
+        empty.close_open_ended();
+        assert_eq!((empty.total(), empty.is_complete()), (Some(0), true));
+        assert_eq!(empty.to_rows(), vec![]);
+
+        let mut known = SegmentMap::new(Some(9000), true);
+        known.advance(0, 5000).unwrap();
+        known.close_open_ended();
+        assert_eq!((known.total(), known.is_complete()), (Some(9000), false));
+        assert_eq!(known.to_rows(), vec![row(0, 0, Some(9000), 5000)]);
+    }
+
+    #[test]
+    fn a_split_is_reported_once() {
+        let mut map = SegmentMap::new(Some(100 * MIB), true);
+        map.claim(MIB).unwrap();
+        assert!(!map.take_split(), "claiming the free segment cuts nothing");
+        map.next_piece(0, 4 * MIB);
+        map.claim(MIB).unwrap();
+        assert!(map.take_split());
+        assert!(!map.take_split(), "reported once");
     }
 
     #[test]
