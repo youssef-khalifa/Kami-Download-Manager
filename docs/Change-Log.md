@@ -41,6 +41,7 @@ The log starts with the transfer engine. Earlier decisions are in [docs/adr](adr
 | 11 | 04/12/2026 | Decision | Engine, Extension | Every encrypted stream is refused, AES-128 included, and so is every live stream. Sluice never fetches keys and never decrypts | Protected content stays refused: this is the project's DRM boundary, and a stream that is still live has no end to download (plan C7) | Owner (delegated) | README, API spec, [ADR 0003](adr/0003-refuse-every-encrypted-stream.md) | 0.1.0 |
 | 12 | 04/12/2026 | Decision | Engine | FFmpeg is found only from the `ffmpeg_path` setting or the absolute folders on `PATH`. It runs with no shell, a fixed demuxer per input and the file protocol only. Without it, a single-track stream is kept as its parts came | A hostile part must not steer FFmpeg to the network or another file, and the current folder must never pick the program (API spec G) | Owner (delegated) | README, API spec | 0.1.0 |
 | 13 | 04/12/2026 | Bug Fix | Engine, Extension, App | Review rounds changed the feature before release: R8-1, V9-1, T10-1, T10-2 and A12-1 to A12-4. The changes cover resume, junctions, parser bounds and the one-at-a-time gate, dropped playlist lines, and focus and visible failure reasons | Code review, security audit, every-scenario testing and the accessibility review of media capture | Owner (delegated) | API spec, DB spec, [Enhancements.md](Enhancements.md) | 0.1.0 |
+| 14 | 04/12/2026 | Scope Add | App, Extension, Scripts | A per-user Windows installer (NSIS), built by `scripts\build-installer.ps1`. It installs Sluice to `%LOCALAPPDATA%\Sluice` without administrator rights, with the browser host and the extension. It registers the host for Chrome, Edge and Firefox, and its uninstaller removes only registrations that point at it. `scripts/live/installer-check.mjs` installs it into a throwaway folder, uses it through Edge, and uninstalls it | The owner asked for an installable `.exe`. Development registration by script is not something a user should have to do (deployment plan W1-W9) | Owner | README, deployment plan | 0.1.0 |
 
 ---
 
@@ -60,8 +61,8 @@ The log starts with the transfer engine. Earlier decisions are in [docs/adr](adr
 
 | Metric | Count |
 |--------|-------|
-| Total Changes | 13 |
-| Scope Additions | 2 |
+| Total Changes | 14 |
+| Scope Additions | 3 |
 | Scope Removals | 0 |
 | Major Decisions | 7 |
-| Approved Changes | 13 |
+| Approved Changes | 14 |

@@ -1,0 +1,7 @@
+{
+  "name": "local.sluice.host",
+  "description": "Sluice browser helper",
+  "path": "sluice-host.exe",
+  "type": "stdio",
+  "allowed_extensions": ["{2b175754-08db-4396-8472-168054c8043f}"]
+}

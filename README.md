@@ -6,7 +6,7 @@ A download manager for Windows, written in Rust: a tray app with a small window,
 
 ## Install, step by step
 
-Sluice has no installer yet: you build it from this repository and run it from the build folder. These steps use PowerShell on Windows 10 or 11 (64-bit). The first build downloads the Rust toolchain and many libraries, so it takes several minutes.
+You build Sluice from this repository: there is no published download yet. The quickest way is to build its installer after steps 1 and 2 (see [Install with the installer](#install-with-the-installer)); steps 3 to 7 run it from the build folder instead, for development. These steps use PowerShell on Windows 10 or 11 (64-bit). The first build downloads the Rust toolchain and many libraries, so it takes several minutes.
 
 ### 1. Install the tools (once)
 
@@ -38,6 +38,20 @@ cd Kami-Download-Manager
 ```
 
 Run every later command from this folder.
+
+### Install with the installer
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
+```
+
+This builds the extension, the browser helper and the app, then `target\release\bundle\nsis\Sluice_0.1.0_x64-setup.exe`. Run that file:
+
+- **No administrator rights.** Sluice installs for your Windows user only, in `%LOCALAPPDATA%\Sluice`, with a Start menu entry; the last page offers a desktop shortcut. The installer also connects Chrome, Edge and Firefox to Sluice, so step 6 is done for you.
+- **"Windows protected your PC".** The installer is not signed. A copy you built yourself runs without a warning, but a copy that was downloaded makes SmartScreen warn. Choose **More info**, then **Run anyway**.
+- **WebView2.** If the WebView2 runtime is missing (rare on Windows 10 with Edge, never on Windows 11), the installer downloads Microsoft's installer for it.
+
+Then load the extension as in step 7, from `%LOCALAPPDATA%\Sluice\extension` instead of `extension\dist` (in Firefox, choose the `manifest.json` in that folder). Start Sluice from the Start menu and continue at step 8.
 
 ### 3. Build Sluice
 
@@ -108,7 +122,9 @@ Known limits:
 
 ### Updating
 
-First quit Sluice from the tray and close your browsers (or turn the Sluice extension off). Windows does not let a build replace a program that is running. Then:
+**With the installer:** `git pull`, build the installer again and run it. It finds the installed version and offers to replace it, closing Sluice if it runs. The download list and the settings stay, and the browsers stay connected. Then press the reload arrow on the Sluice card in the extensions page of Chrome or Edge.
+
+**From the build folder:** first quit Sluice from the tray and close your browsers (or turn the Sluice extension off). Windows does not let a build replace a program that is running. Then:
 
 ```powershell
 git pull
@@ -120,6 +136,10 @@ cd extension; npm ci; npm run build; cd ..
 Reopen your browsers, and in Chrome or Edge press the reload arrow on the Sluice card in the extensions page.
 
 ### Uninstalling
+
+**Installed with the installer:** open **Settings → Apps**, choose **Sluice** and **Uninstall**. This removes the program, its shortcuts and the browsers' connection to it, and keeps the download list and the logs in `%LOCALAPPDATA%\Sluice`; delete that folder too to remove them. Then remove the extension from each browser.
+
+**Run from the build folder:**
 
 1. Disconnect the browsers: `powershell -ExecutionPolicy Bypass -File scripts\unregister-dev-host.ps1`.
 2. Remove the extension from each browser.
@@ -212,6 +232,8 @@ For development. The tools are the ones from [step 1 of the install](#1-install-
 | Build the interface | `trunk build --release` (in `app\ui`) |
 | Develop with live reload | `cargo tauri dev` (in `app`) |
 | Release executables, no installer | `cargo tauri build --no-bundle` (in `app`), then `cargo build --release -p sluice-host` |
+| Installer | `powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1` (the extension, the host as a Tauri sidecar, then `cargo tauri build --config src-tauri/tauri.installer.conf.json`) |
+| Installer check | `node scripts/live/installer-check.mjs` (installs silently into a throwaway folder, uses it through Edge, uninstalls; quit Sluice first, and uninstall a real install first) |
 | Extension | `npm ci`, `npm run check`, `npm test`, `npm run build` (in `extension`) |
 | Icons | `powershell -ExecutionPolicy Bypass -File scripts\make-icon.ps1` |
 | Live check of the built executables | `powershell -ExecutionPolicy Bypass -File scripts\live\run.ps1` (add `-Build release` for the release build and `-Evidence <folder>` to keep a screenshot of the window; quit Sluice first) |

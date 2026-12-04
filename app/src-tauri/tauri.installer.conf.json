@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "publisher": "Sluice",
+    "externalBin": ["binaries/sluice-host"],
+    "resources": {
+      "installer/sluice-host.chromium.json": "sluice-host.chromium.json",
+      "installer/sluice-host.firefox.json": "sluice-host.firefox.json",
+      "../../extension/dist": "extension"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "installer/hooks.nsh"
+      }
+    }
+  }
+}

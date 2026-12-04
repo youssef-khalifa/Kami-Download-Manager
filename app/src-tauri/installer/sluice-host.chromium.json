@@ -1,0 +1,7 @@
+{
+  "name": "local.sluice.host",
+  "description": "Sluice browser helper",
+  "path": "sluice-host.exe",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://bncghnghjmcmgojnpjkobbakmgkebakb/"]
+}
