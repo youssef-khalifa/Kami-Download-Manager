@@ -263,6 +263,34 @@ body {
   accent-color: var(--accent);
 }
 
+/* A stream's kind, next to its name. */
+.kind-label {
+  display: inline-block;
+  margin-inline-start: var(--space-1);
+  padding-inline: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text-muted);
+  font-size: 0.85em;
+  white-space: nowrap;
+}
+
+/* "96 of 571 parts", under the bar. */
+/* A failed row's reason, under its status. The table's cells do not wrap; this does. */
+.row-detail {
+  display: block;
+  max-inline-size: 22rem;
+  font-size: 0.85em;
+  white-space: normal;
+}
+
+.row-parts {
+  display: block;
+  color: var(--text-muted);
+  font-size: 0.85em;
+  font-variant-numeric: tabular-nums;
+}
+
 tr[data-status="failed"] .cell-status {
   color: var(--danger);
 }

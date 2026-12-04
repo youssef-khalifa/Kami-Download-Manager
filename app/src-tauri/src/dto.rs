@@ -1,9 +1,9 @@
 //! Engine types to wire types (plan DP15), and the one error shape commands reject with.
 
 use serde::Serialize;
-use sluice_engine::{Download, EngineError, Page};
+use sluice_engine::{Download, EngineError, Page, StreamRow};
 use sluice_protocol::ErrorBody;
-use sluice_protocol::ui::{DownloadPage, DownloadView};
+use sluice_protocol::ui::{DownloadPage, DownloadView, StreamView};
 use tracing::{debug, error};
 
 pub fn view(download: &Download) -> DownloadView {
@@ -21,6 +21,18 @@ pub fn view(download: &Download) -> DownloadView {
         error: download.error.clone(),
         created_at: download.created_at,
         completed_at: download.completed_at,
+        stream: download.stream.as_ref().map(stream_view),
+    }
+}
+
+/// The work folder and the plan stay inside the app.
+fn stream_view(stream: &StreamRow) -> StreamView {
+    StreamView {
+        kind: stream.kind,
+        media: stream.media,
+        quality: stream.quality.clone(),
+        parts_done: stream.parts_done,
+        parts_total: stream.parts_total,
     }
 }
 
@@ -58,6 +70,79 @@ mod tests {
     use super::*;
     use serde_json::json;
     use sluice_protocol::ErrorCode;
+
+    /// API design (media capture), A: a stream row's view says what the row knows, and never
+    /// its work folder or plan.
+    #[test]
+    fn a_stream_row_maps_to_its_stream_view() {
+        use sluice_engine::store::{NewRow, Store, StreamPlanRow};
+        use sluice_protocol::ui::StreamView;
+        use sluice_protocol::{DownloadSource, DownloadStatus, StartMode, StreamKind, StreamMedia};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sluice.db")).unwrap();
+        let new = |file_name: &str, stream: Option<StreamKind>| NewRow {
+            url: format!("https://cdn.example.net/{file_name}"),
+            referrer: None,
+            user_agent: None,
+            file_name: file_name.to_owned(),
+            save_dir: r"C:\Downloads".into(),
+            start: StartMode::Now,
+            source: DownloadSource::Browser,
+            browser: None,
+            total_bytes: None,
+            content_type: None,
+            expected_sha256: None,
+            name_locked: false,
+            stream,
+        };
+        let file = store.insert_download(&new("a.zip", None)).unwrap();
+        assert_eq!(view(&file).stream, None);
+
+        let added = store
+            .insert_download(&new("talk.mp4", Some(StreamKind::Dash)))
+            .unwrap();
+        assert_eq!(
+            view(&added).stream,
+            Some(StreamView {
+                kind: StreamKind::Dash,
+                media: None,
+                quality: None,
+                parts_done: 0,
+                parts_total: None,
+            })
+        );
+        store
+            .set_status(
+                added.id.0,
+                &[DownloadStatus::Queued],
+                DownloadStatus::Active,
+                None,
+            )
+            .unwrap();
+        let planned = store
+            .record_stream_plan(
+                added.id.0,
+                &StreamPlanRow {
+                    kind: StreamKind::Dash,
+                    media: Some(StreamMedia::Video),
+                    quality: Some("1080p"),
+                    parts_total: 571,
+                    parts_done: 96,
+                    received_bytes: 73_400_320,
+                    media_dir: "talk.mp4.sluice-media",
+                    plan_json: "{}",
+                    final_url: None,
+                },
+            )
+            .unwrap();
+        let value = serde_json::to_value(view(&planned)).unwrap();
+        assert_eq!(
+            value["stream"],
+            json!({ "kind": "dash", "media": "video", "quality": "1080p", "parts_done": 96, "parts_total": 571 })
+        );
+        assert_eq!(value["received_bytes"], 73_400_320);
+    }
 
     #[test]
     fn command_errors_are_plain_error_bodies() {

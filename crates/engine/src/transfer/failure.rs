@@ -10,6 +10,8 @@ use std::time::Duration;
 use sluice_protocol::{ErrorBody, ErrorCode};
 use url::Url;
 
+use super::TransferConfig;
+use super::request::backoff;
 use crate::error::EngineError;
 
 /// Why a transfer cannot go on as it is.
@@ -71,6 +73,19 @@ impl Failure {
         }
     }
 
+    /// The wait before the next attempt: what the server asked for, else the back-off after
+    /// `tries` failed attempts.
+    pub(crate) fn wait(&self, tries: u32, config: &TransferConfig) -> Duration {
+        self.after.unwrap_or_else(|| {
+            backoff(
+                tries,
+                config.backoff_base,
+                config.backoff_cap,
+                fastrand::f64(),
+            )
+        })
+    }
+
     /// The error the download fails with when this is failure number `attempts` in a row.
     pub(crate) fn last(&self, attempts: u32) -> ErrorBody {
         if self.error.code == ErrorCode::Network {
@@ -130,14 +145,32 @@ pub(crate) fn overrun() -> ErrorBody {
 }
 
 pub(crate) fn kept_changing(url: &str) -> ErrorBody {
-    let host = Url::parse(url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_else(|| "The server".to_owned());
     ErrorBody::new(
         ErrorCode::HttpStatus,
-        format!("The file kept changing on {host} during the download"),
+        format!(
+            "The file kept changing on {} during the download",
+            host_of(url)
+        ),
     )
+}
+
+/// A stream that changed at more starts over than allowed (E14).
+pub(crate) fn stream_kept_changing(url: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::HttpStatus,
+        format!(
+            "The stream kept changing on {} during the download",
+            host_of(url)
+        ),
+    )
+}
+
+/// The host of `url`, for a message; "The server" when it has none.
+fn host_of(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "The server".to_owned())
 }
 
 pub(crate) fn checksum_mismatch() -> ErrorBody {
@@ -168,8 +201,14 @@ pub(crate) fn not_enough_space(dir: &Path, needed: u64, free: u64) -> ErrorBody 
 
 /// A failed disk operation in `dir`: `disk_full` when the drive is full, else `io`.
 pub(crate) fn disk(dir: &Path, error: &io::Error) -> Stop {
+    Stop::Fail(disk_error(dir, error))
+}
+
+/// The error of a failed disk operation in `dir`: `disk_full` when the drive is full, else
+/// `io`.
+pub(crate) fn disk_error(dir: &Path, error: &io::Error) -> ErrorBody {
     tracing::warn!(%error, "a disk operation of a transfer failed");
-    let body = if error.kind() == io::ErrorKind::StorageFull {
+    if error.kind() == io::ErrorKind::StorageFull {
         ErrorBody::new(
             ErrorCode::DiskFull,
             format!("Not enough free space on {}", volume(dir)),
@@ -179,8 +218,7 @@ pub(crate) fn disk(dir: &Path, error: &io::Error) -> Stop {
             ErrorCode::Io,
             "The download could not be written to the disk",
         )
-    };
-    Stop::Fail(body)
+    }
 }
 
 /// A few words on what went wrong with a connection. reqwest's own message is never used,

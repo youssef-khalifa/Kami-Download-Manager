@@ -142,6 +142,22 @@ pub enum Verdict {
     Fatal(u16),
 }
 
+/// What an answer means to the request loop, which follows redirects and hands retries back
+/// to the caller. [`classify`] decides it for files; stream parts have their own rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step<V> {
+    /// A redirect to this `Location`, not yet resolved or checked.
+    Redirect(String),
+    /// Try again, after `after` (from `Retry-After`) or else the back-off. `slow_down` (429
+    /// and 503) also holds back new requests until then.
+    Retry {
+        after: Option<Duration>,
+        slow_down: bool,
+    },
+    /// An answer for the caller to read.
+    Answer(V),
+}
+
 /// A `Content-Range` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentRange {

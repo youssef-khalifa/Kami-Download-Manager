@@ -42,6 +42,22 @@ string_enum! {
     }
 }
 
+string_enum! {
+    /// How a stream download is described. A file download has no stream kind.
+    pub enum StreamKind {
+        Hls => "hls",
+        Dash => "dash",
+    }
+}
+
+string_enum! {
+    /// What a stream download holds, once its first start has chosen the tracks.
+    pub enum StreamMedia {
+        Video => "video",
+        Audio => "audio",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,6 +71,21 @@ mod tests {
         assert_eq!(BrowserKind::parse("edge"), Some(BrowserKind::Edge));
         assert_eq!(BrowserKind::parse("Edge"), None);
         assert_eq!(StartMode::default(), StartMode::Queue);
+    }
+
+    #[test]
+    fn stream_values_have_their_spelling() {
+        assert_eq!(StreamKind::ALL, &[StreamKind::Hls, StreamKind::Dash]);
+        assert_eq!(StreamKind::parse("hls"), Some(StreamKind::Hls));
+        assert_eq!(StreamKind::Dash.as_str(), "dash");
+        assert_eq!(StreamMedia::ALL, &[StreamMedia::Video, StreamMedia::Audio]);
+        assert_eq!(StreamMedia::parse("audio"), Some(StreamMedia::Audio));
+        assert_eq!(
+            serde_json::to_string(&StreamMedia::Video).unwrap(),
+            "\"video\""
+        );
+        // A file is the absence of a stream, never a third kind.
+        assert!(serde_json::from_str::<StreamKind>("\"file\"").is_err());
     }
 
     #[test]

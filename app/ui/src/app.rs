@@ -187,6 +187,7 @@ mod tests {
             error: None,
             created_at: id,
             completed_at: None,
+            stream: None,
         }
     }
 

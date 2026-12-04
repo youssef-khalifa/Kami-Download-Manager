@@ -4,7 +4,9 @@
 
 use std::path::PathBuf;
 
-use sluice_protocol::ErrorCode;
+use sluice_protocol::browser::{MAX_PROBE_ITEMS, OfferSource, kind};
+use sluice_protocol::validate::MAX_TITLE_BYTES;
+use sluice_protocol::{ErrorCode, StreamKind, StreamMedia};
 
 fn extension_file(relative: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -42,6 +44,65 @@ fn the_extension_mirrors_every_error_code() {
     // Two quotes per code: nothing in the extension that Rust does not know.
     assert_eq!(union.matches('"').count(), ErrorCode::ALL.len() * 2);
     assert_eq!(set.matches('"').count(), ErrorCode::ALL.len() * 2);
+}
+
+/// The quoted values of a TypeScript union `export type <name> = "a" | "b";`, which must be
+/// exactly `values`.
+fn assert_union(protocol: &str, name: &str, values: &[&str]) {
+    let union = between(protocol, &format!("export type {name} ="), ";");
+    for value in values {
+        assert!(
+            union.contains(&format!("\"{value}\"")),
+            "{value} missing from {name}"
+        );
+    }
+    assert_eq!(
+        union.matches('"').count(),
+        values.len() * 2,
+        "{name}: {union}"
+    );
+}
+
+/// API design (media capture): the probe messages and the stream values.
+#[test]
+fn the_extension_mirrors_the_media_messages() {
+    let protocol = extension_file("src/protocol.ts");
+    let kinds = between(&protocol, "export const Kind = {", "}");
+    for name in [kind::PROBE_MEDIA, kind::MEDIA_INFO] {
+        assert!(
+            kinds.contains(&format!("\"{name}\"")),
+            "{name} missing from Kind"
+        );
+    }
+    assert_union(
+        &protocol,
+        "StreamKind",
+        &spellings(StreamKind::ALL, StreamKind::as_str),
+    );
+    assert_union(
+        &protocol,
+        "StreamMedia",
+        &spellings(StreamMedia::ALL, StreamMedia::as_str),
+    );
+    assert_union(
+        &protocol,
+        "OfferSource",
+        &spellings(OfferSource::ALL, OfferSource::as_str),
+    );
+    // The popup cuts titles and fills probes by these limits.
+    for (name, value) in [
+        ("MAX_PROBE_ITEMS", MAX_PROBE_ITEMS),
+        ("MAX_TITLE_BYTES", MAX_TITLE_BYTES),
+    ] {
+        assert!(
+            protocol.contains(&format!("export const {name} = {value};")),
+            "{name} differs from the app's {value}"
+        );
+    }
+}
+
+fn spellings<T: Copy>(all: &[T], as_str: fn(T) -> &'static str) -> Vec<&'static str> {
+    all.iter().map(|value| as_str(*value)).collect()
 }
 
 #[test]

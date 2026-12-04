@@ -11,11 +11,12 @@ use rusqlite::types::{Type, Value as SqlValue};
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use sluice_protocol::{
     BrowserKind, DownloadSource, DownloadStatus, ErrorBody, ErrorCode, Settings, StartMode,
+    StreamKind, StreamMedia,
 };
 use tracing::warn;
 
 use crate::error::EngineError;
-use crate::model::{Download, DownloadId, FirstAnswer, SegmentRow};
+use crate::model::{Download, DownloadId, FirstAnswer, SegmentRow, StreamRow};
 use crate::now_ms;
 
 pub use migrate::MIGRATION_COUNT;
@@ -25,7 +26,8 @@ pub const MAIN_QUEUE_ID: i64 = 1;
 
 const DOWNLOAD_COLUMNS: &str = "id, url, final_url, referrer, user_agent, file_name, save_dir, status, source, \
     browser, queue_id, queue_position, total_bytes, received_bytes, resumable, etag, last_modified, content_type, \
-    expected_sha256, attempts, error_code, error_message, created_at, updated_at, completed_at, name_locked";
+    expected_sha256, attempts, error_code, error_message, created_at, updated_at, completed_at, name_locked, \
+    stream, stream_media, stream_quality, parts_total, parts_done, media_dir, media_plan";
 
 /// Column limits of migration 1, in characters as SQLite's `length()` counts them.
 const MAX_URL_CHARS: usize = 8192;
@@ -50,6 +52,25 @@ pub struct NewRow {
     pub expected_sha256: Option<String>,
     /// A person or a browser chose `file_name` (database design, migration 2).
     pub name_locked: bool,
+    /// `None`: a file download.
+    pub stream: Option<StreamKind>,
+}
+
+/// What a stream's first start, or a start over, records (Q24).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamPlanRow<'a> {
+    /// The kind as read.
+    pub kind: StreamKind,
+    pub media: Option<StreamMedia>,
+    pub quality: Option<&'a str>,
+    pub parts_total: u32,
+    /// What the work folder already holds: 0 on a first start.
+    pub parts_done: u32,
+    pub received_bytes: u64,
+    pub media_dir: &'a str,
+    pub plan_json: &'a str,
+    /// The offered manifest's final address, after redirects.
+    pub final_url: Option<&'a str>,
 }
 
 pub struct Store {
@@ -92,11 +113,11 @@ impl Store {
         let inserted = conn.execute(
             "INSERT INTO downloads (url, referrer, user_agent, file_name, save_dir, status, source, browser, \
                  queue_id, queue_position, total_bytes, content_type, expected_sha256, created_at, updated_at, \
-                 name_locked) \
+                 name_locked, stream) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, \
                  CASE WHEN ?9 THEN ?10 END, \
                  CASE WHEN ?9 THEN (SELECT coalesce(max(queue_position) + 1, 0) FROM downloads WHERE queue_id = ?10) END, \
-                 ?11, ?12, ?13, ?14, ?14, ?15)",
+                 ?11, ?12, ?13, ?14, ?14, ?15, ?16)",
             params![
                 row.url,
                 row.referrer,
@@ -113,6 +134,7 @@ impl Store {
                 row.expected_sha256,
                 now,
                 row.name_locked,
+                row.stream.map(StreamKind::as_str),
             ],
         );
         match inserted {
@@ -264,16 +286,19 @@ impl Store {
     ) -> Result<Download, EngineError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let stored: Option<(Option<i64>, String)> = tx
+        let stored: Option<(Option<i64>, String, bool)> = tx
             .query_row(
-                "SELECT total_bytes, status FROM downloads WHERE id = ?1",
+                "SELECT total_bytes, status, stream IS NOT NULL FROM downloads WHERE id = ?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let Some((stored_total, status)) = stored else {
+        let Some((stored_total, status, is_stream)) = stored else {
             return Err(EngineError::NotFound(DownloadId(id)));
         };
+        if is_stream {
+            return Err(a_stream(id));
+        }
         if status == DownloadStatus::Completed.as_str() {
             return Err(not_changed(&tx, id)?);
         }
@@ -346,7 +371,7 @@ impl Store {
         let changed = tx.execute(
             "UPDATE downloads SET final_url = ?2, total_bytes = ?3, resumable = ?4, etag = ?5, \
                  last_modified = ?6, content_type = ?7, received_bytes = ?8, updated_at = ?9 \
-             WHERE id = ?1 AND status <> 'completed'",
+             WHERE id = ?1 AND status <> 'completed' AND stream IS NULL",
             params![
                 id,
                 fitting(answer.final_url.as_deref(), MAX_URL_CHARS),
@@ -475,7 +500,8 @@ impl Store {
     }
 
     /// Q19: an active download whose bytes have all arrived becomes `completed` under its
-    /// final name, leaves its queue and loses its segment rows, in one transaction.
+    /// final name, leaves its queue and loses its segment rows, in one transaction. A stream
+    /// also forgets its work folder and plan.
     pub fn complete(
         &self,
         id: i64,
@@ -503,7 +529,7 @@ impl Store {
         tx.execute(
             "UPDATE downloads SET status = 'completed', file_name = ?2, total_bytes = received_bytes, \
                  completed_at = ?3, updated_at = ?3, queue_id = NULL, queue_position = NULL, \
-                 attempts = 0, error_code = NULL, error_message = NULL \
+                 attempts = 0, error_code = NULL, error_message = NULL, media_dir = NULL, media_plan = NULL \
              WHERE id = ?1",
             params![id, file_name, completed_at],
         )?;
@@ -521,7 +547,7 @@ impl Store {
         let changed = tx.execute(
             "UPDATE downloads SET received_bytes = 0, total_bytes = NULL, resumable = 0, etag = NULL, \
                  last_modified = NULL, final_url = NULL, updated_at = ?2 \
-             WHERE id = ?1 AND status <> 'completed'",
+             WHERE id = ?1 AND status <> 'completed' AND stream IS NULL",
             params![id, now_ms()],
         )?;
         if changed == 0 {
@@ -557,6 +583,138 @@ impl Store {
         )?;
         Ok(found)
     }
+
+    /// Q24: what a stream's first start, or a start over, chose. The row must be an active
+    /// stream. The output's size is forgotten until the output exists again (Q26). A work
+    /// folder that another row holds is `TargetInUse`, and the caller tries the next name.
+    pub fn record_stream_plan(
+        &self,
+        id: i64,
+        plan: &StreamPlanRow<'_>,
+    ) -> Result<Download, EngineError> {
+        let conn = self.conn();
+        let updated = conn.execute(
+            "UPDATE downloads SET stream = ?2, stream_media = ?3, stream_quality = ?4, \
+                 parts_total = ?5, parts_done = ?6, received_bytes = ?7, total_bytes = NULL, \
+                 media_dir = ?8, media_plan = ?9, final_url = ?10, updated_at = ?11 \
+             WHERE id = ?1 AND status = 'active' AND stream IS NOT NULL",
+            params![
+                id,
+                plan.kind.as_str(),
+                plan.media.map(StreamMedia::as_str),
+                plan.quality,
+                plan.parts_total,
+                plan.parts_done,
+                to_i64(plan.received_bytes),
+                plan.media_dir,
+                plan.plan_json,
+                fitting(plan.final_url, MAX_URL_CHARS),
+                now_ms(),
+            ],
+        );
+        match updated {
+            Ok(0) => Err(stream_not_changed(&conn, id, DownloadStatus::Active)?),
+            Ok(_) => query_download(&conn, id)?.ok_or(EngineError::NotFound(DownloadId(id))),
+            Err(error) if is_unique_violation(&error) => {
+                let save_dir: String = conn.query_row(
+                    "SELECT save_dir FROM downloads WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                Err(EngineError::TargetInUse(
+                    PathBuf::from(save_dir).join(plan.media_dir),
+                ))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Q25: the parts complete so far, their bytes and the failures, for display. The work
+    /// folder is the truth; a start counts its parts again.
+    pub fn stream_checkpoint(
+        &self,
+        id: i64,
+        parts_done: u32,
+        received_bytes: u64,
+        attempts: u32,
+    ) -> Result<Download, EngineError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE downloads SET parts_done = ?2, received_bytes = ?3, attempts = ?4, updated_at = ?5 \
+             WHERE id = ?1 AND status <> 'completed' AND media_dir IS NOT NULL AND parts_total >= ?2",
+            params![id, parts_done, to_i64(received_bytes), attempts, now_ms()],
+        )?;
+        if changed == 0 {
+            return Err(stream_not_changed(&conn, id, DownloadStatus::Completed)?);
+        }
+        query_download(&conn, id)?.ok_or(EngineError::NotFound(DownloadId(id)))
+    }
+
+    /// Q26: the output exists in the work folder, so its size is stored before it moves to its
+    /// final name (E8). Every part is in it.
+    pub fn stream_output_ready(&self, id: i64, size: u64) -> Result<Download, EngineError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE downloads SET total_bytes = ?2, received_bytes = ?2, parts_done = parts_total, \
+                 updated_at = ?3 \
+             WHERE id = ?1 AND status <> 'completed' AND media_dir IS NOT NULL",
+            params![id, to_i64(size), now_ms()],
+        )?;
+        if changed == 0 {
+            return Err(stream_not_changed(&conn, id, DownloadStatus::Completed)?);
+        }
+        query_download(&conn, id)?.ok_or(EngineError::NotFound(DownloadId(id)))
+    }
+
+    /// Q27: does another row hold this work folder? Served by `downloads_media_dir`.
+    pub fn media_dir_taken_by_other(
+        &self,
+        id: i64,
+        save_dir: &str,
+        media_dir: &str,
+    ) -> Result<bool, EngineError> {
+        let taken = self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM downloads WHERE id <> ?1 AND save_dir = ?2 COLLATE NOCASE \
+             AND media_dir = ?3 COLLATE NOCASE)",
+            params![id, save_dir, media_dir],
+            |row| row.get(0),
+        )?;
+        Ok(taken)
+    }
+}
+
+/// A file-only query was asked about a stream, whose journal is its work folder.
+fn a_stream(id: i64) -> EngineError {
+    EngineError::Inconsistent(format!(
+        "download {id} is a stream, which keeps no segment rows"
+    ))
+}
+
+/// Why an update of a stream row changed nothing. `status` is the one status the update
+/// needs (`Active` for Q24) or, for `Completed`, the one it refuses.
+fn stream_not_changed(
+    conn: &Connection,
+    id: i64,
+    status: DownloadStatus,
+) -> Result<EngineError, EngineError> {
+    let Some(download) = query_download(conn, id)? else {
+        return Ok(EngineError::NotFound(DownloadId(id)));
+    };
+    let wrong_status = match status {
+        DownloadStatus::Completed => download.status == DownloadStatus::Completed,
+        needed => download.status != needed,
+    };
+    Ok(match &download.stream {
+        None => EngineError::Inconsistent(format!("download {id} is a file, not a stream")),
+        Some(_) if wrong_status => EngineError::WrongStatus {
+            id: download.id,
+            status: download.status,
+        },
+        Some(stream) => EngineError::Inconsistent(format!(
+            "stream {id} has no work folder, or fewer than the parts given (it has {:?})",
+            stream.parts_total
+        )),
+    })
 }
 
 /// Refuses a segment map that does not cover the file exactly, before anything is written.
@@ -657,9 +815,10 @@ fn fitting(value: Option<&str>, max_chars: usize) -> Option<&str> {
     value.filter(|text| text.chars().count() <= max_chars)
 }
 
-/// Why an update guarded by the status changed nothing.
+/// Why an update of a file row, guarded by the status, changed nothing.
 fn not_changed(conn: &Connection, id: i64) -> Result<EngineError, EngineError> {
     Ok(match query_download(conn, id)? {
+        Some(download) if download.stream.is_some() => a_stream(id),
         Some(download) => EngineError::WrongStatus {
             id: download.id,
             status: download.status,
@@ -693,6 +852,21 @@ fn download_from_row(row: &Row<'_>) -> rusqlite::Result<Download> {
     let browser: Option<String> = row.get(9)?;
     let error_code: Option<String> = row.get(20)?;
     let error_message: Option<String> = row.get(21)?;
+    let stream = match row.get::<_, Option<String>>(26)? {
+        None => None,
+        Some(kind) => Some(StreamRow {
+            kind: parse_text(26, &kind, StreamKind::parse)?,
+            media: row
+                .get::<_, Option<String>>(27)?
+                .map(|media| parse_text(27, &media, StreamMedia::parse))
+                .transpose()?,
+            quality: row.get(28)?,
+            parts_total: row.get(29)?,
+            parts_done: row.get(30)?,
+            media_dir: row.get(31)?,
+            plan: row.get(32)?,
+        }),
+    };
     Ok(Download {
         id: DownloadId(row.get(0)?),
         url: row.get(1)?,
@@ -726,6 +900,7 @@ fn download_from_row(row: &Row<'_>) -> rusqlite::Result<Download> {
         updated_at: row.get(23)?,
         completed_at: row.get(24)?,
         name_locked: row.get(25)?,
+        stream,
     })
 }
 

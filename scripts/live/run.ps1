@@ -18,6 +18,13 @@
     quit cut short must have resumed with If-Range rather than started over, your Downloads
     folder must get nothing, and the logs are searched for addresses and file names.
 
+    With FFmpeg on PATH, the file server also makes test streams (HLS in TS with separate
+    audio, HLS in fragmented MP4, DASH, an AES-128 playlist and a live one). browser-sim.mjs
+    asks probe_media about them and offers each one, ui-check.mjs waits until they are complete
+    or refused, and each output is read back with ffprobe (picture, sound, length) and for its
+    Mark of the Web. A refused stream must leave no file and no request past its playlist.
+    Without FFmpeg these checks are skipped, and the last line says so.
+
     A throwaway data folder (which holds the download folder) and pipe name keep your own
     Sluice data and Downloads folder out of it. The data folder is deleted when every check
     passes and kept for inspection otherwise. Needs Node.js 22.18 or later and the
@@ -70,7 +77,8 @@ $env:SLUICE_PIPE = "\\.\pipe\sluice-live-$suffix"
 $userDownloads = $null
 try { $userDownloads = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path } catch { }
 if (-not $userDownloads) { $userDownloads = Join-Path $env:USERPROFILE 'Downloads' }
-$checkPatterns = @('live-check*', 'ui-check*', 'cli-check*', 'remove-check*', 'invoice?fdp*', '*.sluice-part')
+$checkPatterns = @('live-check*', 'ui-check*', 'cli-check*', 'remove-check*', 'invoice?fdp*', '*.sluice-part',
+    'Live check*', 'manifest (180p)*', '*.sluice-media')
 function Get-CheckFile([string]$Folder) {
     if (-not (Test-Path -LiteralPath $Folder)) { return }
     foreach ($pattern in $checkPatterns) {
@@ -172,10 +180,45 @@ try {
         Write-Check "$name carries the Mark of the Web with ZoneId=$zone and its addresses" ($missing.Count -eq 0) `
             $(if ($missing.Count -gt 0) { "missing $($missing -join ', '); the stream holds: $($mark -join ' | ')" })
     }
-    $names = @($served.files | ForEach-Object { $_.saved_as })
+    # Media capture (plan T16): each completed stream is one file with its picture and sound, of
+    # the stream's length, marked with the manifest's address; a refused stream left nothing.
+    $streams = @($served.streams)
+    if ($streams.Count -eq 0) {
+        Write-Host "`n== Streams`nSKIP the stream checks: the file server made no streams (FFmpeg is not on PATH)"
+    }
+    else {
+        Write-Host "`n== Streams"
+        foreach ($stream in $streams) {
+            $name = $stream.saved_as
+            $path = Join-Path $downloads $name
+            if ($stream.expect -ne 'completed') {
+                Write-Check "$name ($($stream.expect)) left no file" (-not (Test-Path -LiteralPath $path))
+                continue
+            }
+            if (-not (Test-Path -LiteralPath $path)) {
+                Write-Check "$name was saved in the download folder" $false
+                continue
+            }
+            $probe = & ffprobe -v error -show_entries 'stream=codec_type:format=duration' -of json $path | Out-String | ConvertFrom-Json
+            $kinds = @($probe.streams | ForEach-Object { $_.codec_type })
+            $seconds = [double]$probe.format.duration
+            $expected = $stream.duration_ms / 1000
+            Write-Check "$name holds picture and sound of $expected s" `
+                (($kinds -contains 'video') -and ($kinds -contains 'audio') -and [Math]::Abs($seconds - $expected) -le 0.5) `
+                "streams: $($kinds -join ', '); $seconds s"
+            $mark = @(Get-Content -LiteralPath $path -Stream Zone.Identifier -ErrorAction SilentlyContinue)
+            $wanted = @("ZoneId=$zone", "HostUrl=$($stream.url)", "ReferrerUrl=$($stream.referrer)")
+            $missing = @($wanted | Where-Object { $mark -cnotcontains $_ })
+            Write-Check "$name carries the Mark of the Web with the manifest's address" ($missing.Count -eq 0) `
+                $(if ($missing.Count -gt 0) { "missing $($missing -join ', '); the stream holds: $($mark -join ' | ')" })
+        }
+    }
+
+    $names = @($served.files | ForEach-Object { $_.saved_as }) +
+        @($streams | Where-Object { $_.expect -eq 'completed' } | ForEach-Object { $_.saved_as })
     $extra = @(Get-ChildItem -LiteralPath $downloads -Force -ErrorAction SilentlyContinue |
             Where-Object { $names -notcontains $_.Name } | ForEach-Object { $_.Name })
-    Write-Check 'the download folder holds those files and nothing else (no .sluice-part left)' ($extra.Count -eq 0) ($extra -join ', ')
+    Write-Check 'the download folder holds those files and nothing else (no .sluice-part, no .sluice-media folder left)' ($extra.Count -eq 0) ($extra -join ', ')
     $arrived = @(Get-CheckFile $userDownloads | Where-Object { $alreadyThere -notcontains $_ })
     $inside = $downloads.StartsWith($userDownloads.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
     Write-Check "your Downloads folder got none of the check's files ($userDownloads)" (-not $inside -and $arrived.Count -eq 0) ($arrived -join ', ')
@@ -192,6 +235,13 @@ try {
         Write-Check 'live-check.zip was opened once: the next start resumed it with If-Range' `
             ($openings -eq 1 -and $stats.with_if_range -ge 1) "$openings opening(s), $($stats.with_if_range) ranged requests with If-Range"
         Write-Check 'no If-Range named a stale copy' ($stats.stale_if_range -eq 0) "$($stats.stale_if_range) stale"
+        # C7: a refused stream is refused from its playlist alone. No key, no segment.
+        foreach ($stream in @($streams | Where-Object { $_.expect -ne 'completed' })) {
+            $folder = $stream.path.Substring(0, $stream.path.LastIndexOf('/') + 1)
+            $asked = @($stats.streams.PSObject.Properties | Where-Object { $_.Name.StartsWith($folder) -and $_.Name -ne $stream.path })
+            Write-Check "Sluice asked for nothing past $($stream.path) ($($stream.expect))" ($asked.Count -eq 0) `
+                (($asked | ForEach-Object { "$($_.Name) x$($_.Value)" }) -join ', ')
+        }
     }
 }
 finally {
@@ -205,7 +255,7 @@ Get-ChildItem $logs -File | ForEach-Object {
     Write-Host "--- $($_.Name)"
     Get-Content $_.FullName | ForEach-Object { Write-Host $_ }
 }
-$leaks = Select-String -Path (Join-Path $logs '*') -Pattern 'invoice|/files/|%E2|ui-check|live-check|cli-check|remove-check|127\.0\.0\.1:'
+$leaks = Select-String -Path (Join-Path $logs '*') -Pattern 'invoice|/files/|%E2|ui-check|live-check|cli-check|remove-check|127\.0\.0\.1:|Live check|/streams/|manifest \(180p\)'
 if ($leaks) {
     Write-Host 'FAIL addresses or file names reached the logs:'
     $leaks | ForEach-Object { Write-Host "  $($_.Line)" }
@@ -217,7 +267,12 @@ else {
 
 if ($failed -eq 0) {
     Remove-Item -Recurse -Force $data
-    Write-Host "`nAll live checks passed."
+    if (@($served.streams).Count -eq 0) {
+        Write-Host "`nAll live checks that ran passed. The stream checks did not run: FFmpeg is not on PATH."
+    }
+    else {
+        Write-Host "`nAll live checks passed."
+    }
     exit 0
 }
 Write-Host "`n$failed failure(s) in the live checks; data kept in $data"

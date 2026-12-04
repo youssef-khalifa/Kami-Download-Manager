@@ -11,6 +11,7 @@ pub mod error;
 pub mod filename;
 pub mod http;
 pub mod limits;
+pub mod media;
 pub mod model;
 pub mod paths;
 #[allow(unsafe_code)]
@@ -21,7 +22,8 @@ pub mod transfer;
 
 pub use engine::{Engine, EngineConfig, EngineEvent, ListQuery, Page};
 pub use error::EngineError;
-pub use model::{Download, DownloadId, FirstAnswer, NewDownload, SegmentRow};
+pub use media::MediaConfig;
+pub use model::{Download, DownloadId, FirstAnswer, NewDownload, SegmentRow, StreamRow};
 pub use paths::DataDirs;
 pub use transfer::TransferConfig;
 

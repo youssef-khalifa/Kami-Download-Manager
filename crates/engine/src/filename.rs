@@ -14,6 +14,8 @@ pub const MAX_NAME_UNITS: usize = 200;
 const MAX_EXTENSION_UNITS: usize = 16;
 const MAX_SUFFIX: u32 = 9999;
 pub const FALLBACK_NAME: &str = "download";
+/// The base of a stream's name when nothing else names it.
+const STREAM_BASE: &str = "stream";
 
 /// Device names Windows reserves, whatever the extension.
 const RESERVED: &[&str] = &[
@@ -116,12 +118,12 @@ fn shorten(name: String) -> String {
     }
 }
 
-fn utf16_units(text: &str) -> usize {
+pub(crate) fn utf16_units(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
 /// The longest prefix of whole characters that fits in `max` UTF-16 units.
-fn take_utf16_units(text: &str, max: usize) -> &str {
+pub(crate) fn take_utf16_units(text: &str, max: usize) -> &str {
     let mut used = 0;
     let mut end = 0;
     for (index, c) in text.char_indices() {
@@ -156,6 +158,20 @@ pub fn choose_name(hint: Option<&str>, url: &Url) -> String {
     hint.and_then(sanitize)
         .or_else(|| name_from_url(url))
         .unwrap_or_else(|| FALLBACK_NAME.to_owned())
+}
+
+/// The name of a stream until its first start (API design, "Name"): the hint if usable,
+/// else `<base>.mp4`, where the base is the title (a slash in it is not a folder), else the
+/// address's last segment without its extension, else `stream`.
+pub fn choose_stream_name(hint: Option<&str>, title: Option<&str>, url: &Url) -> String {
+    if let Some(name) = hint.and_then(sanitize) {
+        return name;
+    }
+    let base = title
+        .and_then(|title| sanitize(&title.replace(['/', '\\'], "_")))
+        .or_else(|| name_from_url(url).and_then(|name| sanitize(split_extension(&name).0)))
+        .unwrap_or_else(|| STREAM_BASE.to_owned());
+    sanitize(&format!("{base}.mp4")).unwrap_or_else(|| format!("{STREAM_BASE}.mp4"))
 }
 
 /// First of `name`, `stem (1).ext`, `stem (2).ext`, ... that exists neither as a file nor as a

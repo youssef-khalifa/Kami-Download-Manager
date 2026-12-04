@@ -1,7 +1,8 @@
 // Plays the browser for a live check: starts sluice-host.exe the way Chrome does (origin as
 // the first argument), then speaks native messaging (4-byte little-endian length + JSON).
 // Every offer points at the local file server (file-server.mjs), so accepted offers really
-// download, and --quit comes while the first download is still running.
+// download, and --quit comes while the first download is still running. When the server made
+// test streams, it also asks probe_media about them, as the popup does, and offers each one.
 // Usage: node browser-sim.mjs <host.exe> <app.exe> <manifest.json>
 // (SLUICE_PIPE, SLUICE_DATA_DIR and SLUICE_DOWNLOAD_DIR are inherited.) Normally run by
 // run.ps1, which sets a throwaway data folder, download folder and pipe name first.
@@ -104,6 +105,50 @@ try {
     spoof.re === 6 && spoof.type === "offer_result" && spoof.body?.decision === "accepted",
     `download_id ${spoof.body?.download_id}`,
   );
+
+  // Media capture (plan T16): what the popup asks about the page's streams, then its downloads.
+  // The streams come from file-server.mjs, made with FFmpeg; without it there are none.
+  const streams = manifest.streams ?? [];
+  if (streams.length === 0) {
+    console.log("SKIP the stream offers and the probe: the file server made no streams (FFmpeg is not on PATH)");
+  } else {
+    const byPath = (path) => streams.find((stream) => stream.path === path);
+    const master = byPath("hls-ts/master.m3u8");
+    const variant = master.url.replace("master.m3u8", "video/index.m3u8");
+    const asked = [
+      { url: master.url, stream: "hls", referrer: master.referrer },
+      { url: variant, stream: "hls", referrer: master.referrer },
+      ...["hls-fmp4/index.m3u8", "dash/manifest.mpd", "locked/index.m3u8", "live/index.m3u8"].map((path) => ({
+        url: byPath(path).url,
+        stream: path.endsWith(".mpd") ? "dash" : "hls",
+        referrer: byPath(path).referrer,
+      })),
+    ];
+    send({ v: 1, id: 7, type: "probe_media", body: { items: asked } });
+    const info = await next(20_000);
+    const items = info.body?.items ?? [];
+    check("probe_media is answered with media_info, one entry per address", info.re === 7 && info.type === "media_info" && items.length === asked.length, JSON.stringify(info.body));
+    const about8s = (item) => Math.abs((item?.duration_ms ?? 0) - 8000) <= 100;
+    const clear = (item) => item?.problem === undefined;
+    check("the HLS master is a 180p video of 8 s that Sluice can download", items[0]?.media === "video" && items[0]?.quality === "180p" && about8s(items[0]) && clear(items[0]), JSON.stringify(items[0]));
+    check("the master's video playlist points to it (part_of 0)", items[1]?.part_of === 0, JSON.stringify(items[1]));
+    check("the fragmented MP4 playlist is 8 s and downloadable", about8s(items[2]) && clear(items[2]), JSON.stringify(items[2]));
+    check("the DASH manifest is a 180p video of 8 s and downloadable", items[3]?.media === "video" && items[3]?.quality === "180p" && about8s(items[3]) && clear(items[3]), JSON.stringify(items[3]));
+    check("the AES-128 playlist is refused as protected", items[4]?.problem?.code === "protected", JSON.stringify(items[4]));
+    check("the playlist without an end is refused as live", items[5]?.problem?.code === "live_stream", JSON.stringify(items[5]));
+
+    let id = 8;
+    for (const stream of streams) {
+      send({ v: 1, id, type: "offer", body: { url: stream.url, referrer: stream.referrer, ...stream.offer } });
+      const result = await next();
+      check(
+        `the app accepted the ${stream.offer.source} offer of ${stream.path}`,
+        result.re === id && result.type === "offer_result" && result.body?.decision === "accepted",
+        `download_id ${result.body?.download_id}`,
+      );
+      id += 1;
+    }
+  }
 
   // SD-03: the quit saves the running download and closes within 5 s (shutdown waits 3 s at most).
   const quitSent = Date.now();

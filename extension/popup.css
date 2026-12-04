@@ -1,0 +1,170 @@
+/* The toolbar popup. Every text colour keeps at least 4.5:1 against its background. */
+
+:root {
+  color-scheme: light dark;
+  --text: #111827;
+  --muted: #4b5563;
+  --surface: #ffffff;
+  --line: #d1d5db;
+  --accent: #1d4ed8;
+  --accent-text: #ffffff;
+  --error: #b42318;
+  --ok: #067647;
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #f3f4f6;
+    --muted: #9ca3af;
+    --surface: #111827;
+    --line: #374151;
+    --accent: #2563eb;
+    --error: #fda29b;
+    --ok: #75e0a7;
+  }
+}
+
+body {
+  margin: 0;
+  width: 360px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+main {
+  padding: 12px;
+}
+
+h1 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+p {
+  margin: 2px 0;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+#access {
+  margin-bottom: 8px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+#access p {
+  margin-bottom: 8px;
+}
+
+#notice,
+#empty {
+  margin-bottom: 8px;
+  color: var(--muted);
+}
+
+#list,
+.variants ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+
+.head {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.label {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.kind {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.details,
+.problem-detail {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.problem,
+[data-tone="error"] {
+  color: var(--error);
+}
+
+[data-tone="ok"] {
+  color: var(--ok);
+}
+
+button {
+  margin-top: 4px;
+  padding: 4px 12px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--accent-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+button:disabled,
+button[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: default;
+}
+
+button:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.variants summary {
+  margin-top: 4px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.variants ul {
+  padding-inline-start: 12px;
+}
+
+.variant {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  padding: 2px 0;
+}
+
+.variant .label {
+  font-weight: 400;
+}
+
+.variant .problem {
+  flex-basis: 100%;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

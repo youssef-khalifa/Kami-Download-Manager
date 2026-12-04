@@ -278,6 +278,7 @@ mod mock {
                 error: None,
                 created_at: js_sys::Date::now() as i64,
                 completed_at: None,
+                stream: None,
             };
             self.downloads.push(view.clone());
             Ok(view)

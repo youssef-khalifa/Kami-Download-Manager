@@ -1,4 +1,4 @@
-// Bundles the background script and copies the static files into dist/ (plan DP7).
+// Bundles the background script and the popup, and copies the static files into dist/ (plan DP7).
 // Load dist/ as an unpacked extension (Chrome, Edge) or a temporary add-on (Firefox).
 
 import { build } from "esbuild";
@@ -12,8 +12,8 @@ await rm(dist, { recursive: true, force: true });
 await mkdir(dist, { recursive: true });
 
 await build({
-  entryPoints: [here("./src/background.ts")],
-  outfile: here("./dist/background.js"),
+  entryPoints: { background: here("./src/background.ts"), popup: here("./src/popup-page.ts") },
+  outdir: dist,
   bundle: true,
   format: "iife",
   target: ["chrome120", "edge120", "firefox140"],
@@ -21,6 +21,6 @@ await build({
   logLevel: "info",
 });
 
-for (const item of ["manifest.json", "_locales", "icons"]) {
+for (const item of ["manifest.json", "_locales", "icons", "popup.html", "popup.css"]) {
   await cp(here(`./${item}`), here(`./dist/${item}`), { recursive: true });
 }

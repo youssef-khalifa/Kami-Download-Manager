@@ -1,5 +1,6 @@
 //! The end of a transfer (plan T11): the checksum, the final name without replacing anything
-//! (R5), the Windows security mark (B10), then `completed` (Q19).
+//! (R5), the Windows security mark (B10), then `completed` (Q19). Stream downloads finish the
+//! same way, from their output in the work folder (media-capture plan T10).
 
 use std::fs::File;
 use std::io;
@@ -13,8 +14,10 @@ use super::Shared;
 use super::failure::{self, Stop};
 use crate::error::EngineError;
 use crate::filename::{store_free_name, unique_name};
+use crate::media::workdir;
 use crate::model::Download;
 use crate::platform::{self, Scan};
+use crate::store::Store;
 use crate::{blocking, now_ms};
 
 /// The SHA-256 of `path`, the download's part file or its finished file, against
@@ -40,24 +43,27 @@ fn sha256(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Renames the part file to the target, never over a file that is there (R5): a file that
-/// appeared at the target meanwhile gives the download the next free name.
-pub(super) async fn put_in_place(shared: &Shared, download: Download) -> Result<Download, Stop> {
+/// Renames `source`, the part file or a stream's output, to the target, never over a file that
+/// is there (R5): a file that appeared at the target meanwhile gives the download the next
+/// free name.
+pub(crate) async fn put_in_place(
+    shared: &Shared,
+    download: Download,
+    source: PathBuf,
+) -> Result<Download, Stop> {
     let store = Arc::clone(&shared.store);
     blocking(move || -> Result<Download, Stop> {
         let mut download = download;
         let id = download.id.0;
-        let save_dir = download.save_dir.clone();
-        let dir = PathBuf::from(&save_dir);
-        let part = download.part_path();
+        let dir = PathBuf::from(&download.save_dir);
         loop {
-            match platform::rename_no_replace(&part, &download.target_path()) {
+            match platform::rename_no_replace(&source, &download.target_path()) {
                 Ok(()) => return Ok(download),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    let taken =
-                        |candidate: &str| store.target_taken_by_other(id, &save_dir, candidate);
+                    let wanted = download.file_name.clone();
+                    let row = download.clone();
                     download = store_free_name(
-                        || unique_name(&dir, &download.file_name, taken),
+                        || unique_name(&dir, &wanted, |name| name_taken(&store, &row, name)),
                         |name| store.set_file_name(id, name),
                     )?
                     .ok_or_else(|| EngineError::TargetInUse(download.target_path()))?;
@@ -69,10 +75,30 @@ pub(super) async fn put_in_place(shared: &Shared, download: Download) -> Result<
     .await
 }
 
+/// Whether `candidate` is taken for `download`, beyond the files on disk that
+/// [`unique_name`] checks: another unfinished download's target (Q17) and, for a stream, a
+/// `<candidate>.sluice-media` folder on disk or another row's work folder of that name (Q27;
+/// API design, "Name"). Looks at the disk: callers keep it off the async threads.
+pub(crate) fn name_taken(
+    store: &Store,
+    download: &Download,
+    candidate: &str,
+) -> Result<bool, EngineError> {
+    let (id, save_dir) = (download.id.0, download.save_dir.as_str());
+    if store.target_taken_by_other(id, save_dir, candidate)? {
+        return Ok(true);
+    }
+    if download.stream.is_none() {
+        return Ok(false);
+    }
+    Ok(!workdir::folder_free(Path::new(save_dir), candidate)
+        || store.media_dir_taken_by_other(id, save_dir, &workdir::media_dir_name(candidate))?)
+}
+
 /// Hands the file to Windows' attachment services, which mark it as downloaded and let the
 /// antivirus scan it (B10). When they cannot run, the mark is written directly. A file they
 /// block or remove fails the download with `blocked`, whatever the calls reported.
-pub(super) async fn mark(
+pub(crate) async fn mark(
     target: PathBuf,
     source: String,
     referrer: Option<String>,
@@ -101,7 +127,7 @@ pub(super) async fn mark(
 }
 
 /// Q19, after the last checkpoint stored every byte.
-pub(super) async fn complete(shared: &Shared, download: &Download) -> Result<Download, Stop> {
+pub(crate) async fn complete(shared: &Shared, download: &Download) -> Result<Download, Stop> {
     let store = Arc::clone(&shared.store);
     let (id, name) = (download.id.0, download.file_name.clone());
     let done = blocking(move || store.complete(id, &name, now_ms())).await?;

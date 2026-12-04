@@ -50,6 +50,11 @@ bytes = "1.12.2"
 # CancellationToken for pause, remove and shutdown; already in the lock file through Tauri.
 tokio-util = "0.7.20"
 sha2 = "0.10.9"
+# HLS and DASH parsers for stream downloads (media-capture plan, C16). dash-mpd-core is the
+# parse-only part of dash-mpd: dash-mpd itself always builds a downloader, with its own HTTP
+# client and a decryption module, which Sluice must not ship (protected streams are refused).
+m3u8-rs = "6.0.1"
+dash-mpd-core = "0.1.0"
 
 tauri = { version = "2.12.7", features = ["tray-icon"] }
 tauri-build = { version = "2.7.6", features = [] }

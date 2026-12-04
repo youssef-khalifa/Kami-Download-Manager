@@ -4,7 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BrowserKind, DownloadSource, DownloadStatus, ErrorBody, StartMode};
+use crate::{
+    BrowserKind, DownloadSource, DownloadStatus, ErrorBody, StartMode, StreamKind, StreamMedia,
+};
 
 /// Command names (also the operation ids of the API design).
 pub mod command {
@@ -124,6 +126,26 @@ pub struct DownloadView {
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<i64>,
+    /// Absent for a file download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamView>,
+}
+
+/// What a view says about a stream download. For a stream, `received_bytes` counts the bytes
+/// of the parts so far, and `total_bytes` stays absent until the output exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamView {
+    pub kind: StreamKind,
+    /// Absent until the first start chose the tracks, and when a lone media playlist cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<StreamMedia>,
+    /// The quality label, such as `1080p` or `128 kb/s`; absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    pub parts_done: u32,
+    /// Absent until the first start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts_total: Option<u32>,
 }
 
 /// Payload of `downloads:changed`. `resync` asks the interface to reload the whole list
@@ -155,9 +177,15 @@ pub struct ProgressTick {
     pub total_bytes: Option<u64>,
     /// Bytes per second over the last 2 seconds.
     pub speed_bps: u64,
-    /// Rounded up; absent when the size is unknown or nothing is arriving.
+    /// Rounded up; absent when the size is unknown or nothing is arriving, and for streams.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_secs: Option<u64>,
+    /// Streams only: the parts fetched so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts_done: Option<u32>,
+    /// Streams only, once the first start counted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts_total: Option<u32>,
 }
 
 /// Payload of `browsers:changed`.
@@ -228,6 +256,8 @@ mod tests {
             total_bytes: Some(10),
             speed_bps: 2,
             eta_secs: Some(3),
+            parts_done: None,
+            parts_total: None,
         };
         assert_eq!(
             serde_json::to_value(known).unwrap(),
@@ -272,6 +302,7 @@ mod tests {
             error: None,
             created_at: 1,
             completed_at: None,
+            stream: None,
         };
         let value = serde_json::to_value(&view).unwrap();
         assert!(value.get("browser").is_none() && value.get("total_bytes").is_none());
@@ -282,5 +313,96 @@ mod tests {
         .unwrap();
         assert!(changed.get("resync").is_none());
         assert_eq!(changed["removed"], json!([]));
+    }
+
+    fn file_view() -> DownloadView {
+        DownloadView {
+            id: 57,
+            url: "https://cdn.example.net/talks/42/master.m3u8".into(),
+            file_name: "Rust at scale (1080p).mp4".into(),
+            save_dir: r"C:\Downloads".into(),
+            status: DownloadStatus::Active,
+            source: DownloadSource::Browser,
+            browser: None,
+            queue_id: None,
+            total_bytes: None,
+            received_bytes: 73_400_320,
+            error: None,
+            created_at: 1_764_670_000_000,
+            completed_at: None,
+            stream: None,
+        }
+    }
+
+    /// API design (media capture), A: `stream` is absent for files and says only what is known.
+    #[test]
+    fn a_stream_view_says_what_it_knows() {
+        let file = serde_json::to_value(file_view()).unwrap();
+        assert!(file.get("stream").is_none());
+        // A view written before streams existed still reads.
+        let old: DownloadView = serde_json::from_value(file).unwrap();
+        assert_eq!(old.stream, None);
+
+        let mut view = file_view();
+        view.stream = Some(StreamView {
+            kind: StreamKind::Hls,
+            media: None,
+            quality: None,
+            parts_done: 0,
+            parts_total: None,
+        });
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["stream"],
+            json!({ "kind": "hls", "parts_done": 0 })
+        );
+
+        view.stream = Some(StreamView {
+            kind: StreamKind::Dash,
+            media: Some(StreamMedia::Video),
+            quality: Some("1080p".into()),
+            parts_done: 96,
+            parts_total: Some(571),
+        });
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            value["stream"],
+            json!({ "kind": "dash", "media": "video", "quality": "1080p", "parts_done": 96, "parts_total": 571 })
+        );
+        let back: DownloadView = serde_json::from_value(value).unwrap();
+        assert_eq!(back, view);
+    }
+
+    #[test]
+    fn progress_ticks_carry_parts_only_for_streams() {
+        let file = ProgressTick {
+            id: 42,
+            received_bytes: 5,
+            total_bytes: Some(10),
+            speed_bps: 2,
+            eta_secs: Some(3),
+            parts_done: None,
+            parts_total: None,
+        };
+        let value = serde_json::to_value(file).unwrap();
+        assert!(value.get("parts_done").is_none() && value.get("parts_total").is_none());
+
+        let stream = ProgressTick {
+            id: 57,
+            received_bytes: 73_400_320,
+            total_bytes: None,
+            speed_bps: 3_145_728,
+            eta_secs: None,
+            parts_done: Some(96),
+            parts_total: Some(571),
+        };
+        let value = serde_json::to_value(stream).unwrap();
+        assert_eq!(
+            value,
+            json!({ "id": 57, "received_bytes": 73400320, "speed_bps": 3145728, "parts_done": 96, "parts_total": 571 })
+        );
+        assert_eq!(
+            serde_json::from_value::<ProgressTick>(value).unwrap(),
+            stream
+        );
     }
 }

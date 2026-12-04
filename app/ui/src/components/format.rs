@@ -1,6 +1,7 @@
 //! Numbers and times as the window shows them.
 
 use sluice_protocol::DownloadStatus;
+use sluice_protocol::ui::DownloadView;
 use wasm_bindgen::JsValue;
 
 /// 1024-based units with Windows names (KB, MB, GB), one decimal above bytes.
@@ -38,6 +39,19 @@ pub fn percent(status: DownloadStatus, received: u64, total: Option<u64>) -> Opt
         }
         (DownloadStatus::Active, _) => None,
         _ => Some(0.0),
+    }
+}
+
+/// [`percent`] for a row. A stream's size is unknown until its output exists, so until then
+/// its parts tell how far it is (C13), with no bar while they are still uncounted.
+pub fn row_percent(item: &DownloadView) -> Option<f64> {
+    match &item.stream {
+        Some(stream) if item.total_bytes.is_none() => percent(
+            item.status,
+            u64::from(stream.parts_done),
+            stream.parts_total.map(u64::from),
+        ),
+        _ => percent(item.status, item.received_bytes, item.total_bytes),
     }
 }
 

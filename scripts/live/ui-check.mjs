@@ -1,7 +1,8 @@
 // Live check of the Sluice window through WebView2's DevTools endpoint (the app is started
 // with WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=<port>, test only).
 // Reads what Leptos rendered, adds a download through the form, reads the list back, and
-// waits until every download of the live check is complete.
+// waits until every download of the live check is complete, and every test stream offered by
+// browser-sim.mjs is complete or refused as the file server's manifest expects.
 // Usage: node ui-check.mjs <port> <manifest.json> [window.png]
 // (the file server's manifest; with a third argument, a capture of the window once every
 // download is complete is saved there)
@@ -113,12 +114,12 @@ check("a bad address shows the engine's error next to the field", refused.includ
 const invalid = await evaluate(`document.getElementById("add-url").getAttribute("aria-invalid")`);
 check("the field is marked aria-invalid", invalid === "true", `aria-invalid=${invalid}`);
 
-// The rows as shown: name, status (`data-status`), and the error text of a failed row.
+// The rows as shown: name, status (`data-status`), and the reason a failed row shows under its status.
 async function rows() {
   const shown = await evaluate(`Array.from(document.querySelectorAll(".download-table tbody tr")).map((row) => ({
     name: (row.querySelector(".cell-name")?.innerText ?? "").trim(),
     status: row.dataset.status ?? "",
-    detail: row.querySelector(".cell-status")?.title ?? "",
+    detail: row.querySelector(".cell-status .row-detail")?.textContent ?? "",
   }))`);
   return Array.isArray(shown) ? shown : [];
 }
@@ -207,6 +208,49 @@ check(
   statusesSeen.get(formFile.saved_as).includes("active"),
   statusesSeen.get(formFile.saved_as).join(" → "),
 );
+
+// Media capture (plan T16): the streams browser-sim.mjs offered, read through the IPC by address.
+// A row's name cell also holds its kind, so the IPC tells the rows apart, not the cell's text.
+const streams = manifest.streams ?? [];
+if (streams.length > 0) {
+  let streamRows = [];
+  while (Date.now() < until) {
+    const listing = await invoke("list_downloads", { statuses: [], limit: 100 });
+    const items = listing?.ok ? listing.value.items : [];
+    streamRows = streams.map((stream) => items.find((item) => item.url === stream.url));
+    if (streamRows.every((row) => row && (row.status === "completed" || row.status === "failed"))) break;
+    await sleep(250);
+  }
+  streams.forEach((stream, index) => {
+    const row = streamRows[index];
+    const said = row ? `${row.status}, ${row.file_name}${row.error ? `, ${row.error.code}: ${row.error.message}` : ""}` : "not listed";
+    if (stream.expect === "completed") {
+      check(
+        `${stream.path} is complete as ${stream.saved_as}, a ${stream.offer.stream ?? "dash"} stream${stream.quality ? ` at ${stream.quality}` : ""}`,
+        row?.status === "completed" &&
+          row.file_name === stream.saved_as &&
+          row.stream?.kind === (stream.offer.stream ?? "dash") &&
+          (row.stream?.quality ?? null) === stream.quality,
+        said,
+      );
+    } else {
+      check(`${stream.path} failed with ${stream.expect}`, row?.status === "failed" && row.error?.code === stream.expect && row.file_name === stream.saved_as, said);
+    }
+  });
+  const shownStreams = await rows();
+  const completed = streams.find((stream) => stream.expect === "completed");
+  const shownRow = shownStreams.find((row) => row.name.startsWith(completed.saved_as));
+  check(`the window shows ${completed.saved_as} as a video stream`, shownRow?.name === `${completed.saved_as} Video stream` && shownRow?.status === "completed", shownRow?.name);
+  const locked = streams.find((stream) => stream.expect === "protected");
+  const lockedRow = shownStreams.find((row) => row.name.startsWith(locked.saved_as));
+  check(
+    `the window says why ${locked.saved_as} failed`,
+    lockedRow?.status === "failed" && lockedRow.detail === "This stream is protected, so Sluice will not download it.",
+    lockedRow?.detail,
+  );
+} else {
+  console.log("SKIP the stream rows: the file server made no streams (FFmpeg is not on PATH)");
+}
 
 check("no script errors or CSP violations in the page", problems.length === 0, problems.join(" | "));
 if (screenshotPath) {

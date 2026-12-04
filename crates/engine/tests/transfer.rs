@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sluice_engine::platform::zone_stream;
 use sluice_engine::store::{NewRow, Store};
 use sluice_engine::transfer::{self, Ended, Live, Shared, TransferConfig};
-use sluice_engine::{Download, EngineEvent};
+use sluice_engine::{Download, EngineEvent, MediaConfig};
 use sluice_protocol::{DownloadSource, DownloadStatus, ErrorCode, Settings, StartMode};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
@@ -66,7 +66,14 @@ impl Harness {
         fs::create_dir_all(dir.path().join("downloads")).unwrap();
         let store = Arc::new(Store::open(&dir.path().join("sluice.db")).unwrap());
         let (events, _) = broadcast::channel(256);
-        let shared = Shared::new(Arc::clone(&store), events.clone(), config, &settings).unwrap();
+        let shared = Shared::new(
+            Arc::clone(&store),
+            events.clone(),
+            config,
+            MediaConfig::default(),
+            &settings,
+        )
+        .unwrap();
         Harness {
             dir,
             server: Server::start().await,
@@ -98,6 +105,7 @@ impl Harness {
             content_type: None,
             expected_sha256: None,
             name_locked: true,
+            stream: None,
         }
     }
 

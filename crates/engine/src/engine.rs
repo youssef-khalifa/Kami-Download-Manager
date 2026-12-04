@@ -3,10 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use sluice_protocol::browser::{MediaInfo, ProbeMedia};
 use sluice_protocol::ui::ProgressTick;
 use sluice_protocol::validate::{
-    MAX_MIME_BYTES, MAX_USER_AGENT_BYTES, check_dir, check_optional_text, check_optional_url,
-    check_sha256, check_url,
+    MAX_MIME_BYTES, MAX_TITLE_BYTES, MAX_USER_AGENT_BYTES, check_dir, check_optional_text,
+    check_optional_url, check_sha256, check_url,
 };
 use sluice_protocol::{DownloadStatus, ErrorBody, Settings, SettingsPatch};
 use tokio::runtime::Handle;
@@ -16,6 +17,7 @@ use tracing::{info, warn};
 use crate::blocking;
 use crate::error::EngineError;
 use crate::filename;
+use crate::media::{self, MediaConfig};
 use crate::model::{Download, DownloadId, NewDownload};
 use crate::paths::DataDirs;
 use crate::scheduler::Scheduler;
@@ -32,6 +34,8 @@ pub struct EngineConfig {
     pub default_download_dir: PathBuf,
     /// Timings and sizes of the transfers: `TransferConfig::default()` outside tests.
     pub transfer: TransferConfig,
+    /// Limits of stream downloads and probes, and where FFmpeg is looked for.
+    pub media: MediaConfig,
     /// Where the scheduler and the transfers run. `open` itself may run outside any runtime,
     /// as in Tauri's `setup`.
     pub runtime: Handle,
@@ -124,6 +128,7 @@ impl Engine {
             Arc::clone(&store),
             events.clone(),
             config.transfer,
+            config.media,
             &settings,
         )?;
         let scheduler = Scheduler::spawn(
@@ -172,11 +177,21 @@ impl Engine {
             MAX_USER_AGENT_BYTES,
         )?;
         check_optional_text("mime", new.mime_hint.as_deref(), MAX_MIME_BYTES)?;
+        check_optional_text("title", new.title.as_deref(), MAX_TITLE_BYTES)?;
         let expected_sha256 = new
             .expected_sha256
             .as_deref()
             .map(|hash| check_sha256("expected_sha256", hash))
             .transpose()?;
+        // The offer's kind, else the path's (API design, E "How `Engine::add` treats streams").
+        let stream = new.stream.or_else(|| media::kind_of(&url));
+        if stream.is_some() && expected_sha256.is_some() {
+            // E19: a joined or remuxed file's hash cannot be known in advance.
+            return Err(EngineError::Invalid(ErrorBody::invalid(
+                "expected_sha256",
+                "expected_sha256 cannot be checked on a stream download",
+            )));
+        }
         let save_dir = match new.save_dir {
             Some(dir) => {
                 check_dir("save_dir", &dir)?;
@@ -184,7 +199,17 @@ impl Engine {
             }
             None => self.settings().download_dir,
         };
-        let wanted = filename::choose_name(new.file_name.as_deref(), &url);
+        let wanted = match stream {
+            Some(_) => {
+                filename::choose_stream_name(new.file_name.as_deref(), new.title.as_deref(), &url)
+            }
+            None => filename::choose_name(new.file_name.as_deref(), &url),
+        };
+        // The size and type hints describe a stream's manifest, not its output.
+        let (total_bytes, content_type) = match stream {
+            Some(_) => (None, None),
+            None => (new.total_bytes_hint, new.mime_hint),
+        };
         // A usable hint means a person or a browser chose the name (database design).
         let name_locked = new
             .file_name
@@ -210,10 +235,11 @@ impl Engine {
                 start: new.start,
                 source: new.source,
                 browser: new.browser,
-                total_bytes: new.total_bytes_hint,
-                content_type: new.mime_hint,
+                total_bytes,
+                content_type,
                 expected_sha256,
                 name_locked,
+                stream,
             })
         })
         .await?;
@@ -281,6 +307,27 @@ impl Engine {
     /// now start at the next open.
     pub async fn shutdown(&self) {
         self.inner.scheduler.shutdown().await;
+    }
+
+    /// Reads up to 20 manifests and says what a download of each would get, without fetching a
+    /// part, writing to the store or the disk, or starting anything (C4). Requests carry
+    /// `user_agent`, the browser's, else Sluice's own. Fails only for a request with no items
+    /// or more than 20; every other problem is the item's. Works after `shutdown` too.
+    pub async fn probe_media(
+        &self,
+        request: ProbeMedia,
+        user_agent: Option<String>,
+    ) -> Result<MediaInfo, EngineError> {
+        let count = request.items.len();
+        let info =
+            media::probe::probe(Arc::clone(&self.inner.transfers), request, user_agent).await?;
+        let problems = info
+            .items
+            .iter()
+            .filter(|item| item.problem.is_some())
+            .count();
+        info!(items = count, problems, "media probed");
+        Ok(info)
     }
 
     /// Whether Sluice is asking Windows not to sleep, which it does while a transfer runs

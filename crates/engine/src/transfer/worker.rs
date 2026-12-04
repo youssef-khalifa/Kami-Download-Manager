@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 use super::failure::{self, Attempt, Failure, Stop};
 use super::request::{Asked, Verdict, piece_size};
-use super::session::{Session, wait_for};
+use super::session::Session;
 use crate::limits::HostPermit;
 
 /// An answer whose body has not been read yet, for the connection that continues with it.
@@ -175,7 +175,7 @@ impl Worker {
         } else {
             self.tries
         };
-        let wait = wait_for(&failure, tries, self.session.config());
+        let wait = failure.wait(tries, self.session.config());
         self.tries = self.tries.saturating_add(1);
         if !self.session.resumable {
             return Some(WorkerEnd::Stop(Stop::Lost(wait)));

@@ -18,7 +18,7 @@ pub mod validate;
 pub use envelope::Envelope;
 pub use error::{ErrorBody, ErrorCode};
 pub use settings::{Settings, SettingsPatch};
-pub use types::{BrowserKind, DownloadSource, DownloadStatus, StartMode};
+pub use types::{BrowserKind, DownloadSource, DownloadStatus, StartMode, StreamKind, StreamMedia};
 
 /// Version of the browser and pipe protocol: the `v` field of every envelope.
 pub const PROTOCOL_VERSION: u16 = 1;

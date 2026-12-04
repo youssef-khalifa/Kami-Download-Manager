@@ -1,7 +1,9 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use sluice_protocol::{BrowserKind, DownloadSource, DownloadStatus, ErrorBody, StartMode};
+use sluice_protocol::{
+    BrowserKind, DownloadSource, DownloadStatus, ErrorBody, StartMode, StreamKind, StreamMedia,
+};
 
 /// Extension of the partial file written next to the target until the download completes.
 pub const PART_EXTENSION: &str = "sluice-part";
@@ -45,6 +47,26 @@ pub struct Download {
     pub completed_at: Option<i64>,
     /// A person or a browser chose the name, so the server's name never replaces it.
     pub name_locked: bool,
+    /// `None`: a file download.
+    pub stream: Option<StreamRow>,
+}
+
+/// The stream columns of a row (database design, migration 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRow {
+    pub kind: StreamKind,
+    /// Set by the first start, from the chosen tracks; `None` when a lone media playlist
+    /// cannot tell.
+    pub media: Option<StreamMedia>,
+    pub quality: Option<String>,
+    /// `None` until the first start records its plan; while it is `None`, the next start names
+    /// the stream.
+    pub parts_total: Option<u32>,
+    pub parts_done: u32,
+    /// The work folder's name inside `save_dir`, while the folder exists.
+    pub media_dir: Option<String>,
+    /// The stored plan, as JSON (database design, "The plan document").
+    pub plan: Option<String>,
 }
 
 /// One stored range of a download: `[start, end)` with `received` contiguous bytes from
@@ -96,6 +118,10 @@ pub struct NewDownload {
     pub expected_sha256: Option<String>,
     pub total_bytes_hint: Option<u64>,
     pub mime_hint: Option<String>,
+    /// `None`: a file, unless the address's path ends in `.m3u8` or `.mpd`.
+    pub stream: Option<StreamKind>,
+    /// The page's title, which names a stream; it never locks the name.
+    pub title: Option<String>,
 }
 
 impl NewDownload {
@@ -112,6 +138,8 @@ impl NewDownload {
             expected_sha256: None,
             total_bytes_hint: None,
             mime_hint: None,
+            stream: None,
+            title: None,
         }
     }
 }

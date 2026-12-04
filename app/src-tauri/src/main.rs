@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sluice_engine::{DataDirs, Engine, EngineConfig, TransferConfig};
+use sluice_engine::{DataDirs, Engine, EngineConfig, MediaConfig, TransferConfig};
 use sluice_ipc::PipeName;
 use tauri::{App, AppHandle, Manager, RunEvent};
 use tracing::{error, info, warn};
@@ -34,6 +34,9 @@ const USAGE_EXIT: i32 = 2;
 struct Startup {
     data_dir: PathBuf,
     download_dir: Option<PathBuf>,
+    /// The folders of `PATH`, where FFmpeg is looked for when its setting is empty. The engine
+    /// reads no environment variables, so the app passes them in.
+    ffmpeg_search: Vec<PathBuf>,
     pipe: PipeName,
     cli: Result<cli::Cli, cli::CliError>,
 }
@@ -60,6 +63,9 @@ fn main() -> ExitCode {
     let startup = Startup {
         data_dir,
         download_dir: std::env::var_os("SLUICE_DOWNLOAD_DIR").map(PathBuf::from),
+        ffmpeg_search: std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default(),
         pipe,
         cli: cli::parse(std::env::args().skip(1)),
     };
@@ -153,6 +159,10 @@ fn setup(app: &mut App, startup: Startup) -> Result<(), Box<dyn std::error::Erro
         data_dir: startup.data_dir,
         default_download_dir,
         transfer: TransferConfig::default(),
+        media: MediaConfig {
+            ffmpeg_search: startup.ffmpeg_search,
+            ..MediaConfig::default()
+        },
         // `setup` runs outside the runtime, so the scheduler is given Tauri's.
         runtime: tauri::async_runtime::handle().inner().clone(),
     })

@@ -1,7 +1,7 @@
 //! Every string the window shows (plan D5: English first, one table). A second language is a
 //! second `Strings` value plus a way to choose it; no component holds text of its own.
 
-use sluice_protocol::{DownloadStatus, ErrorCode};
+use sluice_protocol::{DownloadStatus, ErrorCode, StreamMedia};
 
 pub struct Strings {
     pub app_title: &'static str,
@@ -83,6 +83,10 @@ pub fn error_text(code: ErrorCode) -> &'static str {
             "The file is not the expected one: its checksum does not match."
         }
         ErrorCode::Blocked => "Windows security or the antivirus blocked the file.",
+        ErrorCode::Protected => "This stream is protected, so Sluice will not download it.",
+        ErrorCode::LiveStream => "Sluice does not record live streams.",
+        ErrorCode::UnsupportedStream => "Sluice cannot download this stream.",
+        ErrorCode::FfmpegMissing => "FFmpeg is needed to join this stream's video and audio.",
     }
 }
 
@@ -94,6 +98,20 @@ pub fn status_text(status: DownloadStatus) -> &'static str {
         DownloadStatus::Completed => "Complete",
         DownloadStatus::Failed => "Failed",
     }
+}
+
+/// The label next to a stream's name (C13). `None`: the first start has not chosen the tracks.
+pub fn stream_label(media: Option<StreamMedia>) -> &'static str {
+    match media {
+        Some(StreamMedia::Video) => "Video stream",
+        Some(StreamMedia::Audio) => "Audio stream",
+        None => "Stream",
+    }
+}
+
+/// A stream's progress while its size is unknown.
+pub fn parts_text(done: u32, total: u32) -> String {
+    format!("{done} of {total} parts")
 }
 
 /// Accessible name of a row's remove button.

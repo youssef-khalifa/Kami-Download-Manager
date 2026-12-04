@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use sluice_engine::store::Store;
 use sluice_engine::{
-    Download, DownloadId, Engine, EngineConfig, EngineError, EngineEvent, ListQuery, NewDownload,
-    TransferConfig,
+    Download, DownloadId, Engine, EngineConfig, EngineError, EngineEvent, ListQuery, MediaConfig,
+    NewDownload, TransferConfig,
 };
 use sluice_protocol::{DownloadSource, DownloadStatus, ErrorCode, SettingsPatch, StartMode};
 use tempfile::TempDir;
@@ -48,6 +48,7 @@ fn open(data: &Path, downloads: &Path) -> Engine {
         data_dir: data.to_path_buf(),
         default_download_dir: downloads.to_path_buf(),
         transfer: fast(),
+        media: MediaConfig::default(),
         runtime: tokio::runtime::Handle::current(),
     })
     .expect("engine opens")

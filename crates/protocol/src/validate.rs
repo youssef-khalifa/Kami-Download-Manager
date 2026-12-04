@@ -15,6 +15,8 @@ pub const MAX_MIME_BYTES: usize = 255;
 pub const MAX_COOKIE_BYTES: usize = 16 * 1024;
 pub const MAX_SHORT_TEXT_BYTES: usize = 128;
 pub const MAX_TYPE_BYTES: usize = 64;
+/// A tab title that names a stream.
+pub const MAX_TITLE_BYTES: usize = 1024;
 
 /// Length and control-character check for any text field.
 pub fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(), ErrorBody> {

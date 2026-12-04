@@ -1,11 +1,14 @@
 //! Store and schema behaviour, checked against a real database file.
 
 use rusqlite::Connection;
-use sluice_engine::store::{MAIN_QUEUE_ID, MIGRATION_COUNT, NewRow, Store};
-use sluice_engine::{Download, DownloadId, EngineError, FirstAnswer, SegmentRow};
-use sluice_protocol::{DownloadSource, DownloadStatus, ErrorBody, ErrorCode, StartMode};
+use sluice_engine::store::{MAIN_QUEUE_ID, MIGRATION_COUNT, NewRow, Store, StreamPlanRow};
+use sluice_engine::{Download, DownloadId, EngineError, FirstAnswer, SegmentRow, StreamRow};
+use sluice_protocol::{
+    DownloadSource, DownloadStatus, ErrorBody, ErrorCode, StartMode, StreamKind, StreamMedia,
+};
 
 const V1_SCHEMA: &str = include_str!("../src/store/sql/0001_init.sql");
+const V2_SCHEMA: &str = include_str!("../src/store/sql/0002_name_locked.sql");
 const DIR: &str = r"C:\Downloads";
 
 fn row(file_name: &str, start: StartMode) -> NewRow {
@@ -22,6 +25,50 @@ fn row(file_name: &str, start: StartMode) -> NewRow {
         content_type: None,
         expected_sha256: None,
         name_locked: false,
+        stream: None,
+    }
+}
+
+/// The plan document of the database design's example.
+const PLAN: &str = r#"{"version":1,"main":{"type":"hls_variant","bandwidth":5000000,"resolution":[1920,1080],"codecs":"avc1.640028"},"audio":{"type":"hls_rendition","group_id":"aud","name":"English","language":"en"},"parts":[286,285],"formats":["iso_bmff","iso_bmff"],"output":"ffmpeg"}"#;
+const FOLDER: &str = "Rust at scale (1080p).mp4.sluice-media";
+const MANIFEST: &str = "https://cdn.example.net/talks/42/master.m3u8";
+
+fn stream_row(file_name: &str, start: StartMode) -> NewRow {
+    NewRow {
+        url: MANIFEST.to_owned(),
+        total_bytes: None,
+        stream: Some(StreamKind::Hls),
+        ..row(file_name, start)
+    }
+}
+
+/// An active stream download whose first start has not recorded a plan yet.
+fn stream_started(store: &Store, file_name: &str) -> i64 {
+    let id = store
+        .insert_download(&stream_row(file_name, StartMode::Now))
+        .unwrap()
+        .id
+        .0;
+    store
+        .set_status(id, &[DownloadStatus::Queued], DownloadStatus::Active, None)
+        .unwrap()
+        .expect("the new row is queued");
+    id
+}
+
+/// What a first start records: 571 parts of 1080p video, none in the folder yet.
+fn plan(media_dir: &str) -> StreamPlanRow<'_> {
+    StreamPlanRow {
+        kind: StreamKind::Hls,
+        media: Some(StreamMedia::Video),
+        quality: Some("1080p"),
+        parts_total: 571,
+        parts_done: 0,
+        received_bytes: 0,
+        media_dir,
+        plan_json: PLAN,
+        final_url: Some(MANIFEST),
     }
 }
 
@@ -78,7 +125,7 @@ fn migrations_apply_once() {
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
     assert_eq!(version, MIGRATION_COUNT);
-    assert_eq!(MIGRATION_COUNT, 2);
+    assert_eq!(MIGRATION_COUNT, 3);
     let mode: String = conn
         .pragma_query_value(None, "journal_mode", |r| r.get(0))
         .unwrap();
@@ -728,4 +775,386 @@ fn oversized_server_values_are_not_stored() {
         (None, None, None, None)
     );
     assert_eq!(stored.total_bytes, Some(1024));
+}
+
+/// Database design (media capture): migration 3 keeps every existing row a file download.
+#[test]
+fn version_2_rows_stay_file_downloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sluice.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(V1_SCHEMA).unwrap();
+        conn.execute_batch(V2_SCHEMA).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        conn.execute_batch(
+            "INSERT INTO downloads (url, file_name, save_dir, source, created_at, updated_at) \
+             VALUES ('https://example.org/a.zip', 'a.zip', 'C:\\Downloads', 'manual', 1, 1); \
+             INSERT INTO downloads (url, file_name, save_dir, status, source, total_bytes, \
+                 received_bytes, created_at, updated_at, completed_at) \
+             VALUES ('https://example.org/b.zip', 'b.zip', 'C:\\Downloads', 'completed', 'manual', \
+                 5, 5, 1, 1, 2);",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let rows = store.list_downloads(&[], None, 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.stream.is_none()), "{rows:?}");
+    let parts_done: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT sum(parts_done) FROM downloads", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(parts_done, 0);
+}
+
+/// Q3: a stream is added with its kind; everything else waits for its first start.
+#[test]
+fn a_stream_is_added_with_its_kind_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("sluice.db")).unwrap();
+    let added = store
+        .insert_download(&stream_row("Rust at scale.mp4", StartMode::Now))
+        .unwrap();
+    assert_eq!(
+        added.stream,
+        Some(StreamRow {
+            kind: StreamKind::Hls,
+            media: None,
+            quality: None,
+            parts_total: None,
+            parts_done: 0,
+            media_dir: None,
+            plan: None,
+        })
+    );
+    let file = store
+        .insert_download(&row("a.zip", StartMode::Now))
+        .unwrap();
+    assert_eq!(file.stream, None);
+}
+
+/// Q24, on a first start and on a start over.
+#[test]
+fn recording_a_plan_stores_the_tracks_and_the_work_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("sluice.db")).unwrap();
+    let id = stream_started(&store, "Rust at scale (1080p).mp4");
+    let recorded = store.record_stream_plan(id, &plan(FOLDER)).unwrap();
+    assert_eq!(
+        recorded.stream,
+        Some(StreamRow {
+            kind: StreamKind::Hls,
+            media: Some(StreamMedia::Video),
+            quality: Some("1080p".into()),
+            parts_total: Some(571),
+            parts_done: 0,
+            media_dir: Some(FOLDER.into()),
+            plan: Some(PLAN.into()),
+        })
+    );
+    assert_eq!(recorded.final_url.as_deref(), Some(MANIFEST));
+    assert_eq!((recorded.total_bytes, recorded.received_bytes), (None, 0));
+
+    // The output was ready, then lost: the start over keeps what the folder holds and
+    // forgets the output's size.
+    store.stream_output_ready(id, 5_000_000).unwrap();
+    let over = store
+        .record_stream_plan(
+            id,
+            &StreamPlanRow {
+                media: Some(StreamMedia::Audio),
+                quality: Some("128 kb/s"),
+                parts_total: 600,
+                parts_done: 12,
+                received_bytes: 4096,
+                ..plan(FOLDER)
+            },
+        )
+        .unwrap();
+    let stream = over.stream.unwrap();
+    assert_eq!(
+        (
+            stream.media,
+            stream.quality.as_deref(),
+            stream.parts_total,
+            stream.parts_done
+        ),
+        (Some(StreamMedia::Audio), Some("128 kb/s"), Some(600), 12)
+    );
+    assert_eq!((over.total_bytes, over.received_bytes), (None, 4096));
+}
+
+#[test]
+fn a_plan_is_recorded_only_for_an_active_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("sluice.db")).unwrap();
+    let queued = store
+        .insert_download(&stream_row("q.mp4", StartMode::Queue))
+        .unwrap()
+        .id
+        .0;
+    assert!(matches!(
+        store.record_stream_plan(queued, &plan(FOLDER)),
+        Err(EngineError::WrongStatus { .. })
+    ));
+    let file = started(&store, "a.zip", StartMode::Now);
+    assert!(matches!(
+        store.record_stream_plan(file, &plan(FOLDER)),
+        Err(EngineError::Inconsistent(_))
+    ));
+    assert!(matches!(
+        store.record_stream_plan(9999, &plan(FOLDER)),
+        Err(EngineError::NotFound(_))
+    ));
+    assert_eq!(store.get_download(file).unwrap().unwrap().stream, None);
+}
+
+/// Q25.
+#[test]
+fn a_stream_checkpoint_stores_parts_bytes_and_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("sluice.db")).unwrap();
+    let id = stream_started(&store, "talk.mp4");
+    assert!(
+        matches!(
+            store.stream_checkpoint(id, 0, 0, 0),
+            Err(EngineError::Inconsistent(_))
+        ),
+        "nothing to count against before the plan"
+    );
+    store.record_stream_plan(id, &plan(FOLDER)).unwrap();
+    let saved = store.stream_checkpoint(id, 96, 73_400_320, 2).unwrap();
+    assert_eq!(
+        (
+            saved.stream.unwrap().parts_done,
+            saved.received_bytes,
+            saved.attempts
+        ),
+        (96, 73_400_320, 2)
+    );
+    assert!(
+        matches!(
+            store.stream_checkpoint(id, 572, 0, 0),
+            Err(EngineError::Inconsistent(_))
+        ),
+        "more parts than the plan has"
+    );
+    assert_eq!(
+        store
+            .get_download(id)
+            .unwrap()
+            .unwrap()
+            .stream
+            .unwrap()
+            .parts_done,
+        96
+    );
+
+    // A pause saves the progress too.
+    store
+        .set_status(id, &[DownloadStatus::Active], DownloadStatus::Paused, None)
+        .unwrap()
+        .unwrap();
+    let paused = store.stream_checkpoint(id, 97, 74_000_000, 2).unwrap();
+    assert_eq!(paused.stream.unwrap().parts_done, 97);
+
+    let file = started(&store, "a.zip", StartMode::Now);
+    assert!(matches!(
+        store.stream_checkpoint(file, 0, 0, 0),
+        Err(EngineError::Inconsistent(_))
+    ));
+}
+
+/// Q26 and the changed Q19.
+#[test]
+fn the_output_size_is_stored_before_it_moves_and_completion_forgets_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("sluice.db")).unwrap();
+    let id = stream_started(&store, "Rust at scale (1080p).mp4");
+    assert!(
+        matches!(
+            store.stream_output_ready(id, 1),
+            Err(EngineError::Inconsistent(_))
+        ),
+        "no plan, no folder"
+    );
+    store.record_stream_plan(id, &plan(FOLDER)).unwrap();
+    store.stream_checkpoint(id, 560, 600_000_000, 0).unwrap();
+    let ready = store.stream_output_ready(id, 598_765_432).unwrap();
+    assert_eq!(
+        (ready.total_bytes, ready.received_bytes),
+        (Some(598_765_432), 598_765_432)
+    );
+    let stream = ready.stream.unwrap();
+    assert_eq!(stream.parts_done, 571, "every part is in the output");
+    assert_eq!(
+        stream.media_dir.as_deref(),
+        Some(FOLDER),
+        "the folder stays until the output is in place"
+    );
+
+    let done = store
+        .complete(id, "Rust at scale (1080p).mp4", 9000)
+        .unwrap();
+    assert_eq!(
+        (done.status, done.total_bytes),
+        (DownloadStatus::Completed, Some(598_765_432))
+    );
+    let stream = done.stream.unwrap();
+    assert_eq!((stream.media_dir, stream.plan), (None, None));
+    assert_eq!(
+        (
+            stream.kind,
+            stream.media,
+            stream.quality.as_deref(),
+            stream.parts_total
+        ),
+        (
+            StreamKind::Hls,
+            Some(StreamMedia::Video),
+            Some("1080p"),
+            Some(571)
+        ),
+        "the row still says what it was"
+    );
+    assert!(matches!(
+        store.stream_output_ready(id, 1),
+        Err(EngineError::WrongStatus { .. })
+    ));
+}
+
+/// Q27 and the unique index `downloads_media_dir`.
+#[test]
+fn a_work_folder_belongs_to_one_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("sluice.db")).unwrap();
+    let a = stream_started(&store, "a.mp4");
+    let b = stream_started(&store, "b.mp4");
+    store
+        .record_stream_plan(a, &plan("talk.mp4.sluice-media"))
+        .unwrap();
+    assert!(
+        !store
+            .media_dir_taken_by_other(a, DIR, "talk.mp4.sluice-media")
+            .unwrap(),
+        "the row itself does not count"
+    );
+    assert!(
+        store
+            .media_dir_taken_by_other(b, r"c:\downloads", "TALK.mp4.sluice-media")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .media_dir_taken_by_other(b, r"D:\Other", "talk.mp4.sluice-media")
+            .unwrap()
+    );
+    match store.record_stream_plan(b, &plan("Talk.MP4.sluice-media")) {
+        Err(EngineError::TargetInUse(path)) => assert!(path.ends_with("Talk.MP4.sluice-media")),
+        other => panic!("expected TargetInUse, got {other:?}"),
+    }
+    assert_eq!(
+        store
+            .get_download(b)
+            .unwrap()
+            .unwrap()
+            .stream
+            .unwrap()
+            .media_dir,
+        None
+    );
+
+    // Completion frees the folder's name.
+    store.stream_output_ready(a, 100).unwrap();
+    store.complete(a, "a.mp4", 1).unwrap();
+    assert!(
+        !store
+            .media_dir_taken_by_other(b, DIR, "talk.mp4.sluice-media")
+            .unwrap()
+    );
+    store
+        .record_stream_plan(b, &plan("talk.mp4.sluice-media"))
+        .unwrap();
+}
+
+/// Q9, Q16 and Q20 serve files only: a stream's journal is its work folder.
+#[test]
+fn file_queries_refuse_a_stream_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("sluice.db")).unwrap();
+    let id = stream_started(&store, "talk.mp4");
+    let results = [
+        store
+            .checkpoint(id, &[seg(0, 0, None, 0)], 0, None)
+            .map(drop),
+        store
+            .record_first_answer(id, &answer(None), &[seg(0, 0, None, 0)])
+            .map(drop),
+        store.reset_progress(id).map(drop),
+    ];
+    for result in results {
+        assert!(
+            matches!(result, Err(EngineError::Inconsistent(_))),
+            "{result:?}"
+        );
+    }
+    assert!(store.segments(id).unwrap().is_empty());
+}
+
+/// The CHECKs of migration 3 (database design, "Field notes").
+#[test]
+fn the_schema_keeps_stream_columns_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sluice.db");
+    let store = Store::open(&path).unwrap();
+    let file = store
+        .insert_download(&row("a.zip", StartMode::Now))
+        .unwrap()
+        .id
+        .0;
+    let planned = stream_started(&store, "talk.mp4");
+    store.record_stream_plan(planned, &plan(FOLDER)).unwrap();
+    let unplanned = stream_started(&store, "other.mp4");
+    let conn = Connection::open(&path).unwrap();
+    let refused = |sql: &str, id: i64| conn.execute(sql, [id]).is_err();
+
+    for sql in [
+        "UPDATE downloads SET stream_media = 'video' WHERE id = ?1",
+        "UPDATE downloads SET stream_quality = '1080p' WHERE id = ?1",
+        "UPDATE downloads SET parts_total = 5 WHERE id = ?1",
+        "UPDATE downloads SET parts_done = 1 WHERE id = ?1",
+        "UPDATE downloads SET parts_total = 5, media_dir = 'x', media_plan = '{}' WHERE id = ?1",
+    ] {
+        assert!(refused(sql, file), "stream fields on a file row: {sql}");
+    }
+    for sql in [
+        "UPDATE downloads SET media_dir = NULL WHERE id = ?1",
+        "UPDATE downloads SET media_plan = NULL WHERE id = ?1",
+        "UPDATE downloads SET parts_total = NULL WHERE id = ?1",
+        "UPDATE downloads SET media_plan = 'not json' WHERE id = ?1",
+        "UPDATE downloads SET media_plan = json_quote(hex(zeroblob(8192))) WHERE id = ?1",
+        "UPDATE downloads SET parts_done = 572 WHERE id = ?1",
+        "UPDATE downloads SET status = 'completed', completed_at = 1 WHERE id = ?1",
+    ] {
+        assert!(refused(sql, planned), "{sql}");
+    }
+    for sql in [
+        "UPDATE downloads SET media_dir = 'x', media_plan = '{}' WHERE id = ?1",
+        "UPDATE downloads SET stream = 'file' WHERE id = ?1",
+        "UPDATE downloads SET stream_media = 'subtitles' WHERE id = ?1",
+        "UPDATE downloads SET stream_quality = '' WHERE id = ?1",
+        "UPDATE downloads SET parts_total = 200001 WHERE id = ?1",
+        "UPDATE downloads SET parts_done = 1 WHERE id = ?1",
+    ] {
+        assert!(refused(sql, unplanned), "{sql}");
+    }
+    assert!(!refused(
+        "UPDATE downloads SET parts_done = 571 WHERE id = ?1",
+        planned
+    ));
+    assert!(!refused(
+        "UPDATE downloads SET parts_total = 200000, stream_media = 'audio' WHERE id = ?1",
+        unplanned
+    ));
 }

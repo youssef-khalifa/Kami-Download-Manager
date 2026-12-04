@@ -26,6 +26,15 @@ string_enum! {
         DiskFull => "disk_full",
         ChecksumMismatch => "checksum_mismatch",
         Blocked => "blocked",
+        /// An encrypted stream (any HLS key method but `NONE`, any DASH `ContentProtection`).
+        /// Sluice never fetches a key and never decrypts.
+        Protected => "protected",
+        /// A stream that has not ended.
+        LiveStream => "live_stream",
+        /// A stream Sluice cannot read or produce.
+        UnsupportedStream => "unsupported_stream",
+        /// A stream needs FFmpeg, which was not found or did not start.
+        FfmpegMissing => "ffmpeg_missing",
     }
 }
 
@@ -100,7 +109,26 @@ mod tests {
             assert_eq!(code.as_str(), spelling);
             assert_eq!(ErrorCode::parse(spelling), Some(code));
         }
-        assert_eq!(ErrorCode::ALL.len(), 19);
+    }
+
+    /// API design (media capture), "Error codes added".
+    #[test]
+    fn media_codes_have_their_spelling() {
+        let codes = [
+            (ErrorCode::Protected, "protected"),
+            (ErrorCode::LiveStream, "live_stream"),
+            (ErrorCode::UnsupportedStream, "unsupported_stream"),
+            (ErrorCode::FfmpegMissing, "ffmpeg_missing"),
+        ];
+        for (code, spelling) in codes {
+            assert_eq!(code.as_str(), spelling);
+            assert_eq!(ErrorCode::parse(spelling), Some(code));
+            assert_eq!(
+                serde_json::to_string(&code).unwrap(),
+                format!("\"{spelling}\"")
+            );
+        }
+        assert_eq!(ErrorCode::ALL.len(), 23);
     }
 
     #[test]

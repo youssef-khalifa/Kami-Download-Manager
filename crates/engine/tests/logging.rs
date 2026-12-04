@@ -8,6 +8,7 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sluice_engine::MediaConfig;
 use sluice_engine::store::{NewRow, Store};
 use sluice_engine::transfer::{self, Ended, Live, Shared, TransferConfig};
 use sluice_protocol::{DownloadSource, DownloadStatus, Settings, StartMode};
@@ -36,6 +37,7 @@ async fn a_restart_from_byte_0_is_logged() {
         Arc::clone(&store),
         events,
         TransferConfig::default(),
+        MediaConfig::default(),
         &Settings::default(),
     )
     .unwrap();
@@ -58,6 +60,7 @@ async fn a_restart_from_byte_0_is_logged() {
             content_type: None,
             expected_sha256: None,
             name_locked: true,
+            stream: None,
         })
         .unwrap();
     let download = store

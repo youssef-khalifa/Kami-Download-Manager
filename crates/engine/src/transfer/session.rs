@@ -25,7 +25,7 @@ use url::Url;
 use super::failure::{self, Attempt, Failure, Stop};
 use super::fetch::Requester;
 use super::part_file::PartFile;
-use super::request::{Asked, Identity, Known, Verdict, backoff, if_range};
+use super::request::{Asked, Identity, Known, Verdict, if_range};
 use super::segments::SegmentMap;
 use super::worker::{self, Opening, WorkerEnd};
 use super::{Ended, Live, Shared, TransferConfig, finish};
@@ -83,18 +83,6 @@ fn count(failures: &AtomicU32, config: &TransferConfig, failure: &Failure) -> Re
     } else {
         Ok(())
     }
-}
-
-/// The wait before the next attempt: what the server asked for, else the back-off.
-pub(super) fn wait_for(failure: &Failure, tries: u32, config: &TransferConfig) -> Duration {
-    failure.after.unwrap_or_else(|| {
-        backoff(
-            tries,
-            config.backoff_base,
-            config.backoff_cap,
-            fastrand::f64(),
-        )
-    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -422,7 +410,7 @@ impl Transfer {
     /// Counts a failed attempt of the first request and waits before the next.
     async fn retry_wait(&self, failure: &Failure, tries: &mut u32) -> Result<(), Stop> {
         count(&self.failures, &self.shared.config, failure)?;
-        let wait = wait_for(failure, *tries, &self.shared.config);
+        let wait = failure.wait(*tries, &self.shared.config);
         *tries = tries.saturating_add(1);
         tokio::select! {
             () = tokio::time::sleep(wait) => Ok(()),
@@ -834,7 +822,12 @@ impl Transfer {
             .await
             .map_err(|error| failure::disk(&session.dir, &error))?;
         finish::verify(&self.download, self.download.part_path()).await?;
-        self.download = finish::put_in_place(&self.shared, self.download.clone()).await?;
+        self.download = finish::put_in_place(
+            &self.shared,
+            self.download.clone(),
+            self.download.part_path(),
+        )
+        .await?;
         finish::mark(
             self.download.target_path(),
             session.url.to_string(),

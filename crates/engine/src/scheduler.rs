@@ -28,6 +28,7 @@ use tracing::{error, info, warn};
 use crate::blocking;
 use crate::engine::EngineEvent;
 use crate::error::EngineError;
+use crate::media::{self, workdir::WorkDir};
 use crate::model::{Download, DownloadId};
 use crate::platform::KeepAwake;
 use crate::store::{MAIN_QUEUE_ID, Store};
@@ -149,6 +150,8 @@ enum State {
 struct Running {
     live: Arc<Live>,
     cancel: CancellationToken,
+    /// A stream download: its progress counts parts, and its time left is unknown.
+    stream: bool,
     meter: Meter,
     /// Commands for this download that wait until the transfer has stopped, in order.
     waiting: VecDeque<Command>,
@@ -399,8 +402,9 @@ impl Actor {
         }
     }
 
-    /// Deletes the part file of an unfinished download, or with `delete_file` the finished
-    /// file when no other download points at it (R5); then the row.
+    /// Deletes the part file of an unfinished download, or Sluice's files in the work folder
+    /// of an unfinished stream (R3), or with `delete_file` the finished file when no other
+    /// download points at it (R5); then the row.
     async fn remove_now(&mut self, id: DownloadId, delete_file: bool) -> Result<(), EngineError> {
         let store = Arc::clone(&self.store);
         blocking(move || {
@@ -414,6 +418,10 @@ impl Actor {
                     )?
                 {
                     remove_file_if_present(&download.target_path())?;
+                }
+            } else if let Some(stream) = &download.stream {
+                if let Some(media_dir) = &stream.media_dir {
+                    WorkDir::at(Path::new(&download.save_dir), media_dir).remove()?;
                 }
             } else {
                 remove_file_if_present(&download.part_path())?;
@@ -559,25 +567,33 @@ impl Actor {
         Ok(started)
     }
 
-    /// Runs the transfer of an `active` download.
+    /// Runs the transfer of an `active` download: a file's, or a stream's.
     async fn launch(&mut self, download: Download) {
         let id = download.id;
+        let stream = download.stream.is_some();
         let live = Arc::new(Live::new());
         let cancel = CancellationToken::new();
         // Sent before the transfer can send anything of its own.
         self.emit(EngineEvent::Upserted(Arc::new(download.clone())));
-        let task = self.tasks.spawn(transfer::run(
-            Arc::clone(&self.shared),
-            download,
-            Arc::clone(&live),
-            cancel.clone(),
-        ));
+        let (shared, transfer_live) = (Arc::clone(&self.shared), Arc::clone(&live));
+        let task = if stream {
+            self.tasks
+                .spawn(media::run(shared, download, transfer_live, cancel.clone()))
+        } else {
+            self.tasks.spawn(transfer::run(
+                shared,
+                download,
+                transfer_live,
+                cancel.clone(),
+            ))
+        };
         self.task_ids.insert(task.id(), id);
         self.running.insert(
             id,
             Running {
                 live,
                 cancel,
+                stream,
                 meter: Meter::new(self.shared.config().speed_window),
                 waiting: VecDeque::new(),
             },
@@ -617,12 +633,21 @@ impl Actor {
                 let received = running.live.received();
                 let total = running.live.total();
                 let speed = running.meter.speed(now, received);
+                // A stream's size is known only once its output is (API design, "Progress").
+                let (eta, parts_done, parts_total) = if running.stream {
+                    let (done, total) = running.live.parts();
+                    (None, Some(done), total)
+                } else {
+                    (eta_secs(received, total, speed), None, None)
+                };
                 ProgressTick {
                     id: id.0,
                     received_bytes: received,
                     total_bytes: total,
                     speed_bps: speed,
-                    eta_secs: eta_secs(received, total, speed),
+                    eta_secs: eta,
+                    parts_done,
+                    parts_total,
                 }
             })
             .collect();
@@ -669,6 +694,7 @@ fn remove_file_if_present(path: &Path) -> Result<(), EngineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::MediaConfig;
     use crate::store::NewRow;
     use crate::transfer::TransferConfig;
     use sluice_protocol::{DownloadSource, Settings, StartMode};
@@ -685,6 +711,7 @@ mod tests {
             Arc::clone(&store),
             events.clone(),
             TransferConfig::default(),
+            MediaConfig::default(),
             &Settings::default(),
         )
         .unwrap();
@@ -702,6 +729,7 @@ mod tests {
                 content_type: None,
                 expected_sha256: None,
                 name_locked: true,
+                stream: None,
             })
             .unwrap();
         store.set_status(row.id.0, &[Queued], Active, None).unwrap();
@@ -727,6 +755,7 @@ mod tests {
             Running {
                 live: Arc::new(Live::new()),
                 cancel: CancellationToken::new(),
+                stream: false,
                 meter: Meter::new(Duration::from_secs(1)),
                 waiting: VecDeque::new(),
             },

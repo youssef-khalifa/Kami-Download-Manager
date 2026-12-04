@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 
 use crate::ErrorBody;
 use crate::browser::CaptureSettings;
-use crate::validate::check_dir;
+use crate::validate::{check_dir, check_text, is_absolute_windows_path};
 
 /// File types offered to Sluice by default (lowercase, no dot).
 pub const DEFAULT_CAPTURE_EXTENSIONS: &[&str] = &[
@@ -66,6 +66,7 @@ pub const DEFAULT_CAPTURE_EXTENSIONS: &[&str] = &[
 pub const MIN_SPEED_LIMIT_BPS: u64 = 16 * 1024;
 pub const MAX_CAPTURE_EXTENSIONS: usize = 200;
 pub const MAX_CONNECTIONS: u8 = 32;
+pub const MAX_FFMPEG_PATH_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -85,6 +86,9 @@ pub struct Settings {
     pub start_app_on_capture: bool,
     pub notify_on_complete: bool,
     pub start_with_windows: bool,
+    /// FFmpeg, which joins and remuxes streams: an absolute path to an `.exe`, or empty to look
+    /// for `ffmpeg.exe` on `PATH`. Whether the file exists is checked when a stream needs it.
+    pub ffmpeg_path: String,
 }
 
 impl Default for Settings {
@@ -104,6 +108,7 @@ impl Default for Settings {
             start_app_on_capture: true,
             notify_on_complete: true,
             start_with_windows: false,
+            ffmpeg_path: String::new(),
         }
     }
 }
@@ -134,6 +139,8 @@ pub struct SettingsPatch {
     pub notify_on_complete: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_with_windows: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_path: Option<String>,
 }
 
 impl Settings {
@@ -174,6 +181,9 @@ impl Settings {
                 format!("{bad:?} is not a file type (1 to 16 lowercase letters or digits)"),
             ));
         }
+        if !self.ffmpeg_path.is_empty() {
+            check_program_path("ffmpeg_path", &self.ffmpeg_path)?;
+        }
         Ok(())
     }
 
@@ -213,6 +223,9 @@ impl Settings {
         }
         if let Some(value) = patch.start_with_windows {
             next.start_with_windows = value;
+        }
+        if let Some(value) = &patch.ffmpeg_path {
+            next.ffmpeg_path = value.clone();
         }
         next
     }
@@ -272,6 +285,23 @@ impl Settings {
         let settings = serde_json::from_value(Value::Object(merged)).unwrap_or_default();
         (settings, warnings)
     }
+}
+
+/// An absolute Windows path (the [`check_dir`] shape) ending in `.exe`, in any case.
+fn check_program_path(field: &str, value: &str) -> Result<(), ErrorBody> {
+    check_text(field, value, MAX_FFMPEG_PATH_BYTES)?;
+    let is_exe = value
+        .len()
+        .checked_sub(4)
+        .and_then(|start| value.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe"));
+    if !is_exe || !is_absolute_windows_path(value) {
+        return Err(ErrorBody::invalid(
+            field,
+            format!("{field} must be empty or an absolute path to an .exe file"),
+        ));
+    }
+    Ok(())
 }
 
 fn is_valid_extension(ext: &str) -> bool {
@@ -352,11 +382,48 @@ mod tests {
         assert!(valid().apply(&bad).validate().is_err());
     }
 
+    /// API design (media capture), A: empty, or an absolute path to an `.exe`.
+    #[test]
+    fn ffmpeg_path_is_empty_or_an_absolute_exe() {
+        assert_eq!(Settings::default().ffmpeg_path, "");
+        for good in [
+            "",
+            r"C:\Tools\ffmpeg\bin\ffmpeg.exe",
+            "D:/ffmpeg/FFMPEG.EXE",
+            r"\\server\share\ffmpeg.exe",
+        ] {
+            let patch = SettingsPatch {
+                ffmpeg_path: Some(good.into()),
+                ..Default::default()
+            };
+            let next = valid().apply(&patch);
+            assert_eq!(next.ffmpeg_path, good);
+            assert!(next.validate().is_ok(), "{good}");
+        }
+        let too_long = format!(r"C:\{}\ffmpeg.exe", "a".repeat(1100));
+        for bad in [
+            "ffmpeg.exe",
+            r"bin\ffmpeg.exe",
+            r"C:\Tools\ffmpeg",
+            r"C:\Tools\ffmpeg.exe.txt",
+            "C:\\Tools\\ff\tmpeg.exe",
+            too_long.as_str(),
+        ] {
+            let patch = SettingsPatch {
+                ffmpeg_path: Some(bad.into()),
+                ..Default::default()
+            };
+            let error = valid().apply(&patch).validate().unwrap_err();
+            assert_eq!(error.field.as_deref(), Some("ffmpeg_path"), "{bad}");
+        }
+    }
+
     #[test]
     fn entries_round_trip() {
         let mut settings = valid();
         settings.max_connections = 12;
         settings.capture_enabled = false;
+        settings.ffmpeg_path = r"C:\Tools\ffmpeg.exe".into();
         let (back, warnings) = Settings::from_entries(settings.to_entries());
         assert_eq!(back, settings);
         assert!(warnings.is_empty());

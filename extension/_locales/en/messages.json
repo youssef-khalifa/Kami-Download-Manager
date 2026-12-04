@@ -15,6 +15,82 @@
     "message": "Download with Sluice",
     "description": "Context-menu entry on links, images, video and audio."
   },
+  "popup_heading": {
+    "message": "Media on this page",
+    "description": "Heading of the toolbar popup, which lists the video and audio the current tab loaded."
+  },
+  "popup_access_text": {
+    "message": "Sluice lists the video and audio that pages load. To see them, it needs access to all sites. Addresses go to the Sluice app only when you open this list or press Download.",
+    "description": "Shown in the popup until the user grants host access on all sites."
+  },
+  "popup_access_button": {
+    "message": "Allow on all sites",
+    "description": "Button that asks the browser for access to all sites."
+  },
+  "popup_empty": {
+    "message": "No video or audio found on this page yet. Start playing it, or reload the page.",
+    "description": "The popup's list is empty."
+  },
+  "popup_probing": {
+    "message": "Getting details from Sluice…",
+    "description": "While the Sluice app reads the listed streams for their quality and length."
+  },
+  "popup_app_down": {
+    "message": "Sluice is not running, so details are missing. Download starts it.",
+    "description": "The Sluice app is not running, so the popup shows the streams without quality or length."
+  },
+  "popup_download": {
+    "message": "Download",
+    "description": "Button on each item of the popup."
+  },
+  "popup_download_named": {
+    "message": "Download $NAME$",
+    "description": "Accessible name of an item's Download button.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "talk.mp4"
+      }
+    }
+  },
+  "popup_sending": {
+    "message": "Sending to Sluice…",
+    "description": "After Download is pressed, until the Sluice app answers."
+  },
+  "popup_added": {
+    "message": "Added to Sluice.",
+    "description": "The Sluice app took the download."
+  },
+  "popup_variants": {
+    "message": "Playlists in this stream: $COUNT$",
+    "description": "Summary of the playlists folded under a stream, such as its video and audio tracks.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "kind_video": {
+    "message": "Video",
+    "description": "Kind of a listed item: a video file."
+  },
+  "kind_audio": {
+    "message": "Audio",
+    "description": "Kind of a listed item: an audio file."
+  },
+  "kind_video_stream": {
+    "message": "Video stream",
+    "description": "Kind of a listed item: an HLS or DASH stream with video."
+  },
+  "kind_audio_stream": {
+    "message": "Audio stream",
+    "description": "Kind of a listed item: an HLS or DASH stream with audio only."
+  },
+  "kind_stream": {
+    "message": "Stream",
+    "description": "Kind of a listed item: an HLS or DASH stream whose content is not known yet."
+  },
   "error_not_http": {
     "message": "Sluice downloads only http and https addresses.",
     "description": "The clicked link or media is not an http or https address."
@@ -94,5 +170,21 @@
   "error_blocked": {
     "message": "Windows security or the antivirus blocked the downloaded file.",
     "description": "Error code blocked."
+  },
+  "error_protected": {
+    "message": "This stream is protected, so Sluice will not download it.",
+    "description": "Error code protected: an encrypted or DRM stream, which Sluice refuses."
+  },
+  "error_live_stream": {
+    "message": "Sluice does not record live streams.",
+    "description": "Error code live_stream."
+  },
+  "error_unsupported_stream": {
+    "message": "Sluice cannot download this stream.",
+    "description": "Error code unsupported_stream."
+  },
+  "error_ffmpeg_missing": {
+    "message": "FFmpeg is needed to join this stream's video and audio.",
+    "description": "Error code ffmpeg_missing. FFmpeg is a program name; keep it."
   }
 }

@@ -98,6 +98,8 @@ mod tests {
                 total_bytes: Some(10_485_760),
                 speed_bps: 2_097_152,
                 eta_secs: Some(3),
+                parts_done: None,
+                parts_total: None,
             },
             ProgressTick {
                 id: 46,
@@ -105,6 +107,8 @@ mod tests {
                 total_bytes: None,
                 speed_bps: 524_288,
                 eta_secs: None,
+                parts_done: None,
+                parts_total: None,
             },
         ];
         let (name, payload) = interface_event(&EngineEvent::Progress(Arc::new(ticks)));

@@ -16,6 +16,8 @@ export const Kind = {
   pong: "pong",
   appState: "app_state",
   captureSettings: "capture_settings",
+  probeMedia: "probe_media",
+  mediaInfo: "media_info",
 } as const;
 
 export type ErrorCode =
@@ -37,7 +39,11 @@ export type ErrorCode =
   | "http_status"
   | "disk_full"
   | "checksum_mismatch"
-  | "blocked";
+  | "blocked"
+  | "protected"
+  | "live_stream"
+  | "unsupported_stream"
+  | "ffmpeg_missing";
 
 export interface ErrorBody {
   code: ErrorCode;
@@ -76,7 +82,14 @@ export interface Welcome {
   capture?: CaptureSettings;
 }
 
-export type OfferSource = "context_menu" | "download";
+/** How a stream is described; a file has no stream kind. */
+export type StreamKind = "hls" | "dash";
+
+/** What a stream holds once its tracks are chosen. */
+export type StreamMedia = "video" | "audio";
+
+/** `popup`: Download pressed in the toolbar popup; the app treats it like `context_menu`. */
+export type OfferSource = "context_menu" | "download" | "popup";
 
 export interface Offer {
   url: string;
@@ -93,6 +106,43 @@ export interface Offer {
   start_app?: boolean;
   /** `Cookie` header (capture flow); the app keeps it in memory only. */
   cookies?: string;
+  /** Absent: a file. */
+  stream?: StreamKind;
+  /** The tab's title, which names a stream (at most 1,024 bytes; the app drops a longer one). */
+  title?: string;
+}
+
+/** Most manifests one `probe_media` may ask about. */
+export const MAX_PROBE_ITEMS = 20;
+
+/** Longest `Offer.title` in UTF-8 bytes; the app drops a longer one. */
+export const MAX_TITLE_BYTES = 1024;
+
+/** Request `probe_media`: what would a download of each manifest get? Nothing is downloaded. */
+export interface ProbeMedia {
+  items: ProbeItem[];
+}
+
+export interface ProbeItem {
+  url: string;
+  stream: StreamKind;
+  referrer?: string;
+}
+
+/** Reply `media_info`: one item per request item, in the same order. */
+export interface MediaInfo {
+  items: MediaItemInfo[];
+}
+
+export interface MediaItemInfo {
+  media?: StreamMedia;
+  /** Quality label, such as `1080p` or `128 kb/s`. */
+  quality?: string;
+  duration_ms?: number;
+  /** Index, in the request, of a listed master that lists this playlist. */
+  part_of?: number;
+  /** The refusal a download would meet, or why the item could not be read. */
+  problem?: ErrorBody;
 }
 
 export interface OfferResult {
@@ -125,9 +175,13 @@ const ERROR_CODES: ReadonlySet<string> = new Set<ErrorCode>([
   "disk_full",
   "checksum_mismatch",
   "blocked",
+  "protected",
+  "live_stream",
+  "unsupported_stream",
+  "ffmpeg_missing",
 ]);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 

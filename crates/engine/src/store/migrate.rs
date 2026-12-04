@@ -8,6 +8,7 @@ use crate::error::EngineError;
 const MIGRATIONS: &[&str] = &[
     include_str!("sql/0001_init.sql"),
     include_str!("sql/0002_name_locked.sql"),
+    include_str!("sql/0003_streams.sql"),
 ];
 
 /// Schema version this build writes.

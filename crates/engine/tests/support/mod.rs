@@ -215,6 +215,8 @@ enum Route {
         status: u16,
         location: String,
     },
+    /// Every request gets this status and no body, as an address that expired does.
+    Refused(u16),
 }
 
 /// One request as the server saw it.
@@ -323,6 +325,15 @@ impl Server {
                 location: location.to_owned(),
             },
         );
+    }
+
+    /// Answers every request to `path` with `status`, replacing what was there: a signed
+    /// address that expired answers 401, 403 or 410.
+    pub fn refuse(&self, path: &str, status: u16) {
+        self.shared
+            .state()
+            .routes
+            .insert(path.to_owned(), Route::Refused(status));
     }
 
     /// Queues `fault` for the next request to `path` that has none queued before it.
@@ -516,6 +527,10 @@ fn decide(shared: &Shared, request: &Request, connection: usize) -> (Plan, usize
             status: *status,
             headers: vec![("Location", location.clone())],
         },
+        Some(Route::Refused(status)) => Plan::Empty {
+            status: *status,
+            headers: Vec::new(),
+        },
         Some(Route::File {
             resource,
             faults,
@@ -693,7 +708,10 @@ fn reason(status: u16) -> &'static str {
         303 => "See Other",
         307 => "Temporary Redirect",
         308 => "Permanent Redirect",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        410 => "Gone",
         416 => "Range Not Satisfiable",
         429 => "Too Many Requests",
         503 => "Service Unavailable",

@@ -6,9 +6,9 @@ use std::fmt;
 
 use crate::validate::{
     MAX_COOKIE_BYTES, MAX_FILE_NAME_HINT_BYTES, MAX_MIME_BYTES, MAX_SHORT_TEXT_BYTES,
-    MAX_USER_AGENT_BYTES, check_optional_text, check_text, check_url,
+    MAX_TITLE_BYTES, MAX_USER_AGENT_BYTES, check_optional_text, check_text, check_url,
 };
-use crate::{BrowserKind, ErrorBody};
+use crate::{BrowserKind, ErrorBody, StreamKind, StreamMedia};
 
 /// Message types.
 pub mod kind {
@@ -22,6 +22,8 @@ pub mod kind {
     pub const PONG: &str = "pong";
     pub const APP_STATE: &str = "app_state";
     pub const CAPTURE_SETTINGS: &str = "capture_settings";
+    pub const PROBE_MEDIA: &str = "probe_media";
+    pub const MEDIA_INFO: &str = "media_info";
     pub const CLIENT_HELLO: &str = "client_hello";
     pub const SERVER_HELLO: &str = "server_hello";
 }
@@ -78,6 +80,8 @@ string_enum! {
     pub enum OfferSource {
         ContextMenu => "context_menu",
         Download => "download",
+        /// Download pressed in the toolbar popup; follows the `context_menu` rules.
+        Popup => "popup",
     }
 }
 
@@ -129,6 +133,12 @@ pub struct Offer {
     /// `Cookie` header for the address; kept in memory only, never stored or logged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookies: Option<Secret>,
+    /// Absent: a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamKind>,
+    /// The tab's title, which names a stream. It never locks the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 fn yes() -> bool {
@@ -136,8 +146,9 @@ fn yes() -> bool {
 }
 
 impl Offer {
-    /// Checks the fields the download depends on and drops context addresses that are not
-    /// usable `http`/`https` (a link clicked on a `file:` page, for example).
+    /// Checks the fields the download depends on, and drops context addresses that are not
+    /// usable `http`/`https` (a link clicked on a `file:` page, for example) and a title that
+    /// is too long or holds control characters.
     pub fn checked(mut self) -> Result<Offer, ErrorBody> {
         check_url("url", &self.url)?;
         check_optional_text(
@@ -161,8 +172,86 @@ impl Offer {
                 *value = None;
             }
         }
+        if self
+            .title
+            .as_deref()
+            .is_some_and(|title| check_text("title", title, MAX_TITLE_BYTES).is_err())
+        {
+            self.title = None;
+        }
         Ok(self)
     }
+}
+
+/// Most manifests one `probe_media` may ask about.
+pub const MAX_PROBE_ITEMS: usize = 20;
+
+/// Asks what a download of each manifest would get, without downloading anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeMedia {
+    pub items: Vec<ProbeItem>,
+}
+
+impl ProbeMedia {
+    /// Refuses a request with no items or more than [`MAX_PROBE_ITEMS`]. Otherwise every item
+    /// keeps its place: an unusable address becomes that item's problem.
+    pub fn checked(self) -> Result<Vec<Result<ProbeItem, ErrorBody>>, ErrorBody> {
+        if !(1..=MAX_PROBE_ITEMS).contains(&self.items.len()) {
+            return Err(ErrorBody::invalid(
+                "items",
+                format!("items must hold 1 to {MAX_PROBE_ITEMS} addresses"),
+            ));
+        }
+        Ok(self.items.into_iter().map(ProbeItem::checked).collect())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeItem {
+    pub url: String,
+    pub stream: StreamKind,
+    /// Sent as `Referer`; dropped when not a usable http(s) address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referrer: Option<String>,
+}
+
+impl ProbeItem {
+    /// Checks the address and drops an unusable referrer.
+    pub fn checked(mut self) -> Result<ProbeItem, ErrorBody> {
+        check_url("url", &self.url)?;
+        if self
+            .referrer
+            .as_deref()
+            .is_some_and(|text| check_url("referrer", text).is_err())
+        {
+            self.referrer = None;
+        }
+        Ok(self)
+    }
+}
+
+/// The answer to `probe_media`: one item per request item, in the same order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaInfo {
+    pub items: Vec<MediaItemInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaItemInfo {
+    /// `video` when the chosen main track has video, `audio` when only audio was chosen;
+    /// absent when a lone media playlist cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<StreamMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Index, in this request, of a listed master that lists this playlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_of: Option<u32>,
+    /// The refusal a download would meet, or why the probe could not read the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<ErrorBody>,
 }
 
 string_enum! {
@@ -296,6 +385,136 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&declined).unwrap()["reason"]["code"],
             "capture_disabled"
+        );
+    }
+
+    /// API design (media capture), B.
+    #[test]
+    fn a_stream_offer_from_the_popup_parses() {
+        let offer: Offer = serde_json::from_value(json!({
+            "url": "https://cdn.example.net/talks/42/master.m3u8", "stream": "hls",
+            "title": "Rust at scale", "source": "popup"
+        }))
+        .unwrap();
+        assert_eq!(offer.source, OfferSource::Popup);
+        assert_eq!(offer.stream, Some(StreamKind::Hls));
+        let checked = offer.checked().unwrap();
+        assert_eq!(checked.title.as_deref(), Some("Rust at scale"));
+        let value = serde_json::to_value(&checked).unwrap();
+        assert_eq!(
+            (value["stream"].as_str(), value["source"].as_str()),
+            (Some("hls"), Some("popup"))
+        );
+
+        let file: Offer = serde_json::from_value(
+            json!({ "url": "https://example.org/a.zip", "source": "context_menu" }),
+        )
+        .unwrap();
+        let value = serde_json::to_value(&file).unwrap();
+        assert!(value.get("stream").is_none() && value.get("title").is_none());
+    }
+
+    #[test]
+    fn checked_drops_an_unusable_title_but_keeps_the_offer() {
+        for bad in ["x".repeat(MAX_TITLE_BYTES + 1), "two\nlines".to_owned()] {
+            let offer: Offer = serde_json::from_value(json!({
+                "url": "https://example.org/a.m3u8", "title": bad, "source": "popup"
+            }))
+            .unwrap();
+            assert_eq!(offer.checked().unwrap().title, None);
+        }
+        let longest: Offer = serde_json::from_value(json!({
+            "url": "https://example.org/a.m3u8", "title": "x".repeat(MAX_TITLE_BYTES), "source": "popup"
+        }))
+        .unwrap();
+        assert_eq!(
+            longest.checked().unwrap().title.map(|t| t.len()),
+            Some(MAX_TITLE_BYTES)
+        );
+    }
+
+    fn probe_of(count: usize) -> ProbeMedia {
+        let items: Vec<_> = (0..count)
+            .map(|n| json!({ "url": format!("https://cdn.example.net/{n}.m3u8"), "stream": "hls" }))
+            .collect();
+        serde_json::from_value(json!({ "items": items })).unwrap()
+    }
+
+    #[test]
+    fn a_probe_holds_one_to_twenty_items() {
+        for count in [0, MAX_PROBE_ITEMS + 1] {
+            let error = probe_of(count).checked().unwrap_err();
+            assert_eq!(
+                (error.code, error.field.as_deref()),
+                (ErrorCode::InvalidRequest, Some("items")),
+                "{count} items"
+            );
+        }
+        let items = probe_of(MAX_PROBE_ITEMS).checked().unwrap();
+        assert_eq!(items.len(), MAX_PROBE_ITEMS);
+        assert!(items.iter().all(Result::is_ok));
+    }
+
+    #[test]
+    fn a_bad_probe_address_is_a_problem_for_that_item_only() {
+        let probe: ProbeMedia = serde_json::from_value(json!({ "items": [
+            { "url": "https://cdn.example.net/a.m3u8", "stream": "hls", "referrer": "file:///C:/page.html" },
+            { "url": "ftp://cdn.example.net/b.mpd", "stream": "dash" },
+            { "url": "https://cdn.example.net/c.mpd", "stream": "dash", "referrer": "https://video.example.org/" }
+        ] }))
+        .unwrap();
+        let items = probe.checked().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            items[0].as_ref().unwrap().referrer,
+            None,
+            "an unusable referrer is dropped"
+        );
+        assert_eq!(
+            items[1].as_ref().unwrap_err().code,
+            ErrorCode::UnsupportedScheme
+        );
+        assert_eq!(
+            items[2].as_ref().unwrap().referrer.as_deref(),
+            Some("https://video.example.org/")
+        );
+    }
+
+    #[test]
+    fn media_info_leaves_out_what_is_unknown() {
+        let live = "This is a live stream. Sluice downloads only streams that have ended";
+        let info = MediaInfo {
+            items: vec![
+                MediaItemInfo {
+                    media: Some(StreamMedia::Video),
+                    quality: Some("1080p".into()),
+                    duration_ms: Some(2_843_000),
+                    ..Default::default()
+                },
+                MediaItemInfo {
+                    duration_ms: Some(2_843_000),
+                    part_of: Some(0),
+                    ..Default::default()
+                },
+                MediaItemInfo {
+                    problem: Some(ErrorBody::new(ErrorCode::LiveStream, live)),
+                    ..Default::default()
+                },
+            ],
+        };
+        let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(
+            value,
+            json!({ "items": [
+                { "media": "video", "quality": "1080p", "duration_ms": 2843000 },
+                { "duration_ms": 2843000, "part_of": 0 },
+                { "problem": { "code": "live_stream", "message": live } }
+            ] })
+        );
+        assert_eq!(serde_json::from_value::<MediaInfo>(value).unwrap(), info);
+        assert_eq!(
+            (kind::PROBE_MEDIA, kind::MEDIA_INFO),
+            ("probe_media", "media_info")
         );
     }
 

@@ -1,13 +1,14 @@
 //! The Windows calls the transfers need (plan B17): the sparse flag, rename without replace,
-//! free space, Attachment Services with the zone-stream fallback, and keep-awake. The only
-//! engine module allowed `unsafe`; every block says why it is sound.
+//! free space, Attachment Services with the zone-stream fallback, keep-awake, and the job that
+//! ends FFmpeg with Sluice (media capture). The only engine module allowed `unsafe`; every
+//! block says why it is sound.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
@@ -26,6 +27,11 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
 use windows::Win32::UI::Shell::{AttachmentServices, IAttachmentExecute};
@@ -395,6 +401,57 @@ impl Drop for KeepAwake {
     }
 }
 
+/// A job object that ends every process in it when its last handle closes. Windows closes
+/// the handles of a process that ends, so a job Sluice holds ends its processes with Sluice,
+/// however Sluice ends (media capture, G "Crash").
+#[derive(Debug)]
+pub struct KillJob(OwnedHandle);
+
+impl KillJob {
+    pub fn new() -> io::Result<KillJob> {
+        // SAFETY: no security attributes and no name: a new job no other process can open.
+        let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(io_error)?;
+        // SAFETY: CreateJobObjectW has just returned this handle and nothing else owns it.
+        let job = KillJob(unsafe { OwnedHandle::from_raw_handle(job.0) });
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+            .map_err(io::Error::other)?;
+        // SAFETY: the job handle is open. Windows reads `size` bytes from `limits`, which is
+        // that large and lives until the call returns, and writes nothing.
+        unsafe {
+            SetInformationJobObject(
+                HANDLE(job.0.as_raw_handle()),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size,
+            )
+        }
+        .map_err(io_error)?;
+        Ok(job)
+    }
+
+    /// Puts the process `process` in the job. It must be an open handle of a live process with
+    /// `PROCESS_SET_QUOTA` and `PROCESS_TERMINATE` access, as the handle of a child Sluice
+    /// started is; Windows refuses anything else.
+    pub fn assign(&self, process: RawHandle) -> io::Result<()> {
+        // SAFETY: the job handle is open, and Windows checks `process` before it uses it.
+        unsafe { AssignProcessToJobObject(HANDLE(self.0.as_raw_handle()), HANDLE(process)) }
+            .map_err(io_error)
+    }
+}
+
+/// Puts `process`, a child Sluice started, in the job that ends it when Sluice ends (see
+/// [`KillJob::assign`] for the handle). The first call makes the job, which stays open for
+/// the life of the process.
+pub fn end_with_sluice(process: RawHandle) -> io::Result<()> {
+    static JOB: OnceLock<Result<KillJob, String>> = OnceLock::new();
+    JOB.get_or_init(|| KillJob::new().map_err(|error| error.to_string()))
+        .as_ref()
+        .map_err(|reason| io::Error::other(reason.clone()))?
+        .assign(process)
+}
+
 fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(Some(0)).collect()
 }
@@ -723,6 +780,40 @@ mod tests {
             )
         };
         status.is_ok() && state & ES_SYSTEM_REQUIRED.0 != 0
+    }
+
+    /// A process that runs for half a minute unless something ends it.
+    fn long_ping() -> std::process::Child {
+        std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Media capture, G "Running it": a process in a kill-on-close job ends when the job's
+    /// last handle closes, as it does when Sluice ends, however it ends.
+    #[test]
+    fn a_process_in_the_job_ends_when_the_job_closes() {
+        let mut child = long_ping();
+        let job = KillJob::new().unwrap();
+        job.assign(child.as_raw_handle()).unwrap();
+        let started = Instant::now();
+        drop(job);
+        child.wait().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_child_is_tied_to_sluice() {
+        let mut child = long_ping();
+        end_with_sluice(child.as_raw_handle()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

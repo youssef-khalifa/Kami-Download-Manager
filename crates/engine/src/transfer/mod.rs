@@ -5,9 +5,10 @@
 //! request policy ([`request`]). [`part_file`] writes the bytes. The rest drives them: one
 //! task per download, one task per connection.
 
-mod failure;
-mod fetch;
-mod finish;
+// Stream downloads (`crate::media`) make their requests, fail and finish the same way.
+pub(crate) mod failure;
+pub(crate) mod fetch;
+pub(crate) mod finish;
 pub mod part_file;
 pub(crate) mod progress;
 pub mod request;
@@ -15,8 +16,8 @@ pub mod segments;
 mod session;
 mod worker;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use sluice_protocol::Settings;
@@ -28,6 +29,7 @@ use crate::engine::EngineEvent;
 use crate::error::EngineError;
 use crate::http;
 use crate::limits::{HostLimits, SpeedLimit};
+use crate::media::MediaConfig;
 use crate::model::Download;
 use crate::store::Store;
 
@@ -84,7 +86,7 @@ impl Default for TransferConfig {
 }
 
 /// What every transfer shares: the store, the HTTP clients, the speed limit and the host
-/// limits, and the event channel.
+/// limits, the stream limits and the FFmpeg setting, and the event channel.
 #[derive(Debug)]
 pub struct Shared {
     store: Arc<Store>,
@@ -92,9 +94,12 @@ pub struct Shared {
     /// For addresses on this machine, which skip every proxy.
     local_client: reqwest::Client,
     config: TransferConfig,
+    media: MediaConfig,
     speed: SpeedLimit,
     hosts: Arc<HostLimits>,
     max_connections: AtomicU32,
+    /// The `ffmpeg_path` setting: empty means the search folders of `media`.
+    ffmpeg_path: RwLock<String>,
     events: broadcast::Sender<EngineEvent>,
 }
 
@@ -103,6 +108,7 @@ impl Shared {
         store: Arc<Store>,
         events: broadcast::Sender<EngineEvent>,
         config: TransferConfig,
+        media: MediaConfig,
         settings: &Settings,
     ) -> Result<Arc<Shared>, EngineError> {
         Ok(Arc::new(Shared {
@@ -111,8 +117,10 @@ impl Shared {
             speed: SpeedLimit::new(settings.speed_limit_bps),
             hosts: HostLimits::new(u32::from(settings.max_connections_per_host)),
             max_connections: AtomicU32::new(u32::from(settings.max_connections)),
+            ffmpeg_path: RwLock::new(settings.ffmpeg_path.clone()),
             store,
             config,
+            media,
             events,
         }))
     }
@@ -121,18 +129,46 @@ impl Shared {
         &self.config
     }
 
+    pub fn media(&self) -> &MediaConfig {
+        &self.media
+    }
+
     /// New settings reach the running transfers: the speed limit at once, the connection
-    /// caps for the connections that open next.
+    /// caps for the connections that open next, the FFmpeg setting for the next FFmpeg run.
     pub fn apply(&self, settings: &Settings) {
         self.speed.set_rate(settings.speed_limit_bps);
         self.hosts
             .set_cap(u32::from(settings.max_connections_per_host));
         self.max_connections
             .store(u32::from(settings.max_connections), Ordering::Relaxed);
+        settings.ffmpeg_path.clone_into(
+            &mut self
+                .ffmpeg_path
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 
-    fn max_connections(&self) -> u32 {
+    /// The `ffmpeg_path` setting as it is now.
+    pub(crate) fn ffmpeg_path(&self) -> String {
+        self.ffmpeg_path
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// Connections one download may have open at once.
+    pub(crate) fn max_connections(&self) -> u32 {
         self.max_connections.load(Ordering::Relaxed).max(1)
+    }
+
+    /// The speed limit every byte received draws from.
+    pub(crate) fn speed(&self) -> &SpeedLimit {
+        &self.speed
     }
 
     fn client_for(&self, url: &Url) -> &reqwest::Client {
@@ -143,7 +179,7 @@ impl Shared {
         }
     }
 
-    fn emit(&self, download: &Download) {
+    pub(crate) fn emit(&self, download: &Download) {
         // No subscriber (no window, no host) is normal.
         let _ = self
             .events
@@ -152,6 +188,7 @@ impl Shared {
 }
 
 const UNKNOWN: u64 = u64::MAX;
+const UNKNOWN_PARTS: u32 = u32::MAX;
 
 /// What a running transfer has received so far, for progress reports.
 #[derive(Debug)]
@@ -159,6 +196,10 @@ pub struct Live {
     received: AtomicU64,
     /// [`UNKNOWN`] while the size is unknown.
     total: AtomicU64,
+    /// Streams only: the complete parts.
+    parts_done: AtomicU32,
+    /// Streams only: every part, once the first start counted them; [`UNKNOWN_PARTS`] before.
+    parts_total: AtomicU32,
 }
 
 impl Default for Live {
@@ -172,6 +213,8 @@ impl Live {
         Self {
             received: AtomicU64::new(0),
             total: AtomicU64::new(UNKNOWN),
+            parts_done: AtomicU32::new(0),
+            parts_total: AtomicU32::new(UNKNOWN_PARTS),
         }
     }
 
@@ -184,14 +227,48 @@ impl Live {
         (total != UNKNOWN).then_some(total)
     }
 
-    fn set(&self, received: u64, total: Option<u64>) {
+    /// Streams only: the complete parts, and every part once they are counted.
+    pub fn parts(&self) -> (u32, Option<u32>) {
+        let total = self.parts_total.load(Ordering::Relaxed);
+        (
+            self.parts_done.load(Ordering::Relaxed),
+            (total != UNKNOWN_PARTS).then_some(total),
+        )
+    }
+
+    pub(crate) fn set(&self, received: u64, total: Option<u64>) {
         self.received.store(received, Ordering::Relaxed);
         self.total
             .store(total.unwrap_or(UNKNOWN), Ordering::Relaxed);
     }
 
-    fn add(&self, bytes: u64) {
+    pub(crate) fn set_parts(&self, done: u32, total: Option<u32>) {
+        self.parts_done.store(done, Ordering::Relaxed);
+        self.parts_total
+            .store(total.unwrap_or(UNKNOWN_PARTS), Ordering::Relaxed);
+    }
+
+    /// One more part is complete.
+    pub(crate) fn add_part(&self) {
+        self.parts_done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add(&self, bytes: u64) {
         self.received.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Takes back `bytes` that will be fetched again, as a stream part's failed attempt
+    /// does. Never below zero.
+    pub(crate) fn remove(&self, bytes: u64) {
+        let mut received = self.received.load(Ordering::Relaxed);
+        while let Err(now) = self.received.compare_exchange_weak(
+            received,
+            received.saturating_sub(bytes),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            received = now;
+        }
     }
 }
 

@@ -7,6 +7,81 @@
 
 ---
 
+## 04/12/2026 — Media capture: review rounds before release
+
+**Area:** `crates/engine/src/media` (the download session, the work folder, the HLS and DASH parsers and the parsing gate), the toolbar popup (`extension/src/popup-page.ts`) and the window's download rows (`app/ui/src/components/download_list.rs`). "As built" notes for the engine changes are in the API and DB specs.
+**Triggered by:** fullstack-feature `media-capture`, Cycle 4:
+
+- code review: R8-1
+- security audit: V9-1
+- the every-scenario test sweep: T10-1, T10-2
+- the accessibility review: A12-1 to A12-4
+- the refactor in Step 13
+
+**Before:**
+
+```text
+- A crash between removing a stream's work folder and marking it complete left the output
+  in place, yet the next start downloaded the whole stream again as "name (1).mp4".
+- A junction put at a track folder inside a work folder made the next start list and
+  delete Sluice-named files at the junction's target.
+- Inside the 16 MiB manifest limit, one hostile playlist or manifest could cost 1.7 to
+  3.0 GB to parse. Probes parsed several at once, on the async threads.
+- m3u8-rs dropped a BYTERANGE or MAP line it could not read, or a segment address that
+  was not UTF-8, without a word. The stream then completed broken.
+- In the popup, a pressed Download became `disabled`, and a redraw dropped the keyboard
+  focus of a playlist summary. The window showed why a download failed only in a tooltip.
+- `keyed` and `nothing_dropped` each converted the playlist body to text.
+```
+
+**After:**
+
+```text
+- A later start without the work folder checks the target. When it holds exactly
+  total_bytes, the output is in place and is marked and completed. Otherwise the stream
+  starts over (R8-1).
+- open() checks the work folder and each track folder with symlink_metadata. One that is
+  not a real folder fails as a disk error, and nothing at its target is touched (V9-1).
+- The body is counted before it is parsed: at most 400,000 HLS lines or 150,000 DASH
+  elements. Every parse runs on a blocking thread, one at a time in the whole engine, and
+  a panicking parser frees the gate (T10-1).
+- The playlist text is read the way the key check reads it. Every range or map line must
+  survive into its segment, and the segment counts must agree (T10-2).
+- Download is only aria-disabled, so it keeps the focus. Redraws give the focus back to
+  buttons and summaries alike. A failed row shows its reason as text (A12-1 to A12-4).
+- parse() converts the body once and hands the same text to both line checks.
+```
+
+**Why:**
+- A second copy wastes the whole download.
+- Deleting files at a junction's target breaks R3: Sluice never touches a file it may not own.
+- Gigabytes per manifest let one web page crash Sluice when the popup opens.
+- A stream reported complete must be whole.
+- Losing the focus, or showing a reason only on hover, shuts keyboard, screen-reader and touch users out.
+
+**Impact:**
+
+- **Tests:** 519 passing in `cargo test --workspace -- --include-ignored` (exit 0), and 54/54 in the extension.
+- **Regression tests:** each finding has a test that failed before its fix. The browser check has 3 new checks, and the window check 2 changed ones.
+- **Mutation checks:**
+  - 9 for the Step 7 rework;
+  - 17, plus 3 gate re-runs, for Step 10;
+  - 7 integration mutants and 2 panic mutants;
+  - 1 popup mutant for A12-1's guard.
+  All made the suite fail.
+- **Measured:** a hostile manifest is refused before it is parsed. The worst case per document fell from 1.7-3.0 GB to a few hundred MB, and 400,001 lines are refused in under 500 ms.
+- **Live checks:** on the release build, `run.ps1` passed 33/33 and the browser check 35/35 on 04/12/2026.
+- **Known limits kept:**
+  - V9-4 (low): a single 16 MiB attribute line peaks at about 360 MB.
+  - R8-3: a path over about 258 characters reports `ffmpeg_missing`.
+  - R8-4: a service worker's manifests are not listed.
+
+**Docs affected:** none versioned, because there is no PRD or Technical-Spec yet. The API and DB specs carry "As built" notes, and the README describes the result.
+
+**Follow-up idea:** the window shows the text for an error code, not Sluice's own message, so `unsupported_stream` hides the reason the popup shows (Step 12).
+
+---
+
 ## 02/12/2026 — Transfer engine: four review rounds before release
 
 **Area:** `crates/engine`: the transfer session, the finish step, the scheduler and the Windows calls in `platform.rs`. "As built" notes for these changes are in the API and DB specs.
